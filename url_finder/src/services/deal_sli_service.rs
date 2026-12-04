@@ -66,6 +66,9 @@ impl DealSliService {
     ) -> std::result::Result<DealTargetResponse, DealSliServiceError> {
         validate_deal_id(deal_id)?;
         let target = map_upsert_request(deal_id, request)?;
+        let provider_id = ProviderId::new(target.provider_id.clone()).map_err(|error| {
+            DealSliServiceError::InvalidRequest(format!("Invalid provider_id: {error}"))
+        })?;
         let client = build_client(&self.config)
             .map_err(|error| DealSliServiceError::Internal(color_eyre::Report::from(error)))?;
         let fetched_manifest = fetch_manifest_snapshot(
@@ -77,6 +80,12 @@ impl DealSliService {
         .map_err(|error| DealSliServiceError::InvalidRequest(error.to_string()))?;
         let snapshot = map_manifest_snapshot(deal_id, &fetched_manifest);
         let pieces = map_manifest_pieces(fetched_manifest);
+
+        // PoRep providers may have no verified deals, so DMOB discovery never adds them.
+        // Registered before the target so a failed insert cannot leave a target without endpoints.
+        self.storage_provider_repo
+            .insert_batch_if_not_exists(&[provider_id])
+            .await?;
 
         self.repo
             .upsert_manifest_target(&target, &snapshot, &pieces)
