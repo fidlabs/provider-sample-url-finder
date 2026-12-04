@@ -32,7 +32,8 @@ async fn main() -> Result<()> {
         .init();
 
     let pool = sqlx::PgPool::connect(&config.db_url).await?;
-    let dmob_pool = sqlx::PgPool::connect(&config.dmob_db_url).await?;
+    // Lazy so a DMOB outage only fails the DMOB-backed background jobs, not startup.
+    let dmob_pool = sqlx::PgPool::connect_lazy(&config.dmob_db_url)?;
 
     info!("Running database migrations...");
     sqlx::migrate!("../migrations")
