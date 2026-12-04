@@ -185,6 +185,36 @@ async fn test_put_deal_persists_and_get_deal_returns_stored_target() {
 }
 
 #[tokio::test]
+async fn test_put_deal_registers_unknown_provider_for_endpoint_discovery() {
+    let ctx = TestContext::new().await;
+    let request = deal_request(&ctx).await;
+
+    let put_response = ctx
+        .app
+        .put("/deals/123")
+        .authorization_bearer("test-token")
+        .json(&request)
+        .await;
+
+    assert_eq!(put_response.status_code(), StatusCode::OK);
+
+    let registered: Option<(String,)> = sqlx::query_as(
+        r#"SELECT
+                provider_id
+           FROM
+                storage_providers
+           WHERE
+                provider_id = $1"#,
+    )
+    .bind("1234")
+    .fetch_optional(&ctx.dbs.app_pool)
+    .await
+    .expect("Failed to query storage_providers");
+
+    assert_eq!(registered, Some(("1234".to_string(),)));
+}
+
+#[tokio::test]
 async fn test_put_deal_accepts_provider_address_and_stores_provider_id() {
     let ctx = TestContext::new().await;
     let mut request = deal_request(&ctx).await;
@@ -290,6 +320,24 @@ async fn test_put_deal_with_unicode_numeric_provider_id_returns_bad_request() {
             "error_code": "INVALID_REQUEST"
         })
     );
+}
+
+#[tokio::test]
+async fn test_put_deal_with_unicode_provider_address_returns_bad_request_without_storing() {
+    let ctx = TestContext::new().await;
+    let mut request = deal_request(&ctx).await;
+    request["provider_id"] = json!("f0١٢٣٤");
+
+    let response = ctx
+        .app
+        .put("/deals/123")
+        .authorization_bearer("test-token")
+        .json(&request)
+        .await;
+
+    assert_eq!(response.status_code(), StatusCode::BAD_REQUEST);
+    let get_response = ctx.app.get("/deals/123").await;
+    assert_eq!(get_response.status_code(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
