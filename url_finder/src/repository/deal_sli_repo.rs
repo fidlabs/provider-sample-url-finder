@@ -976,7 +976,7 @@ impl DealSliRepository {
     pub async fn claim_due_scheduled_targets(
         &self,
         limit: i64,
-        interval_days: i32,
+        next_run_at: DateTime<Utc>,
     ) -> Result<Vec<String>> {
         Ok(sqlx::query_scalar!(
             r#"WITH due AS (
@@ -988,14 +988,14 @@ impl DealSliRepository {
                         next_run_at <= NOW()
                     ORDER BY
                         next_run_at ASC,
-                        deal_id ASC
+                        RANDOM()
                     LIMIT $1
                     FOR UPDATE SKIP LOCKED
                 )
                 UPDATE
                     deal_sli_target_schedules schedules
                 SET
-                    next_run_at = NOW() + make_interval(days => $2::int),
+                    next_run_at = $2,
                     updated_at = NOW()
                 FROM
                     due
@@ -1005,15 +1005,16 @@ impl DealSliRepository {
                     schedules.deal_id
             "#,
             limit,
-            interval_days
+            next_run_at
         )
         .fetch_all(&self.pool)
         .await?)
     }
 
-    pub async fn get_successful_piece_results_without_bms_jobs(
+    pub async fn get_bms_eligible_piece_results(
         &self,
         run_id: Uuid,
+        min_content_length_exclusive: i64,
     ) -> Result<Vec<DealSliSuccessfulPieceResult>> {
         Ok(sqlx::query_as!(
             DealSliSuccessfulPieceResult,
@@ -1028,6 +1029,8 @@ impl DealSliRepository {
                WHERE
                     result.run_id = $1
                     AND result.success
+                    AND result.size_matched IS TRUE
+                    AND result.content_length > $2
                     AND NOT EXISTS (
                         SELECT
                             1
@@ -1042,7 +1045,8 @@ impl DealSliRepository {
                     result.piece_index ASC,
                     result.url_tested ASC
             "#,
-            run_id
+            run_id,
+            min_content_length_exclusive
         )
         .fetch_all(&self.pool)
         .await?)

@@ -3,8 +3,8 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use url_finder::{
     background::{
-        create_bms_circuit_breaker, run_deal_sli_bms_result_poller_once,
-        run_deal_sli_scheduler_once,
+        DealSliSchedulerStats, create_bms_circuit_breaker, next_deal_sli_window_start,
+        run_deal_sli_bms_result_poller_once, run_deal_sli_scheduler_once,
     },
     bms_client::BmsClient,
     config::Config,
@@ -13,7 +13,7 @@ use url_finder::{
 };
 use uuid::Uuid;
 use wiremock::{
-    Mock, MockServer, ResponseTemplate,
+    Mock, MockServer, Request, Respond, ResponseTemplate,
     matchers::{body_partial_json, header, method, path},
 };
 
@@ -390,7 +390,7 @@ async fn test_deal_sli_bms_result_poller_stores_completed_job_metrics() {
 
 #[tokio::test]
 async fn test_deal_sli_bms_result_poller_stores_failed_or_cancelled_job_without_fake_metrics() {
-    for terminal_status in ["Failed", "Cancelled"] {
+    for terminal_status in ["Failed", "Canceled", "Cancelled"] {
         let ctx = TestContext::new().await;
         let request = deal_request_with_manifest(&ctx).await;
 
@@ -495,6 +495,8 @@ async fn test_deal_sli_bms_result_poller_stores_failed_or_cancelled_job_without_
                 ]
             })
         );
+        // The next iteration reuses this test's database name; free it first.
+        ctx.dbs.app_pool.close().await;
     }
 }
 
@@ -602,4 +604,456 @@ async fn test_deal_sli_bms_result_poller_marks_stale_pending_job_timeout() {
     assert!(row.ttfb_ms.is_none());
     assert!(row.download_speed_mbps.is_none());
     assert!(row.completed_at.is_some());
+}
+
+const LARGE_FILE_SIZE: u64 = 16_000_000_000;
+const BMS_RANGE_SIZE: u64 = 100 * 1024 * 1024;
+
+/// Returns a new BMS job id per request, echoing the requested URL.
+struct UniqueBmsJobResponder;
+
+impl Respond for UniqueBmsJobResponder {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let body: Value = serde_json::from_slice(&request.body).expect("BMS request body is JSON");
+        ResponseTemplate::new(200).set_body_json(json!({
+            "id": Uuid::new_v4(),
+            "status": "Pending",
+            "url": body["url"],
+            "routing_key": "us_east"
+        }))
+    }
+}
+
+struct SchedulerDeps {
+    config: Arc<Config>,
+    deal_sli_service: Arc<DealSliService>,
+    deal_sli_repo: Arc<DealSliRepository>,
+    bms_client: Arc<BmsClient>,
+    circuit_breaker: Arc<url_finder::circuit_breaker::CircuitBreaker>,
+    _bms_mock: MockServer,
+}
+
+impl SchedulerDeps {
+    async fn new(ctx: &TestContext, jobs_per_run: i64) -> Self {
+        let bms_mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/jobs"))
+            .respond_with(UniqueBmsJobResponder)
+            .mount(&bms_mock)
+            .await;
+
+        let mut config = Config::new_for_test(
+            "http://lotus.invalid".to_string(),
+            "http://cid.invalid".to_string(),
+        );
+        config.bms_url = bms_mock.uri();
+        config.deal_sli_bms_jobs_per_run = jobs_per_run;
+        let config = Arc::new(config);
+        let deal_sli_repo = Arc::new(DealSliRepository::new(ctx.dbs.app_pool.clone()));
+        let storage_provider_repo =
+            Arc::new(StorageProviderRepository::new(ctx.dbs.app_pool.clone()));
+        let deal_sli_service = Arc::new(DealSliService::new(
+            deal_sli_repo.clone(),
+            storage_provider_repo,
+            config.clone(),
+        ));
+        let bms_client = Arc::new(BmsClient::new(config.bms_url.clone()));
+
+        Self {
+            config,
+            deal_sli_service,
+            deal_sli_repo,
+            bms_client,
+            circuit_breaker: Arc::new(create_bms_circuit_breaker()),
+            _bms_mock: bms_mock,
+        }
+    }
+
+    async fn run_once(&self) -> DealSliSchedulerStats {
+        run_deal_sli_scheduler_once(
+            &self.config,
+            &self.deal_sli_service,
+            &self.deal_sli_repo,
+            &self.bms_client,
+            &self.circuit_breaker,
+        )
+        .await
+        .expect("scheduler tick should succeed")
+    }
+}
+
+async fn mount_piece_with_size(ctx: &TestContext, piece_cid: &str, total_size: u64) {
+    Mock::given(method("GET"))
+        .and(path(format!("/piece/{piece_cid}")))
+        .and(header("Range", "bytes=0-4095"))
+        .respond_with(
+            ResponseTemplate::new(206)
+                .insert_header("etag", "\"mock-etag\"")
+                .insert_header("Content-Range", format!("bytes 0-4095/{total_size}"))
+                .set_body_raw(vec![0u8; 4096], "application/piece"),
+        )
+        .mount(&ctx.mocks.piece_server)
+        .await;
+}
+
+/// PUTs a deal whose manifest lists `pieces` as (piece_cid, file_size) and mounts a
+/// piece mock that reports that size, so every piece is size-matched.
+async fn put_deal_with_pieces(ctx: &TestContext, deal_id: &str, pieces: &[(&str, u64)]) {
+    let manifest = json!([{
+        "pieces": pieces
+            .iter()
+            .map(|(piece_cid, file_size)| manifest_piece(piece_cid, 1024, *file_size))
+            .collect::<Vec<_>>()
+    }]);
+    let manifest_body = manifest.to_string();
+    let manifest_path = format!("/manifest-{deal_id}.json");
+
+    Mock::given(method("GET"))
+        .and(path(manifest_path.clone()))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/json")
+                .set_body_string(manifest_body.clone()),
+        )
+        .mount(&ctx.mocks.piece_server)
+        .await;
+    for (piece_cid, file_size) in pieces {
+        mount_piece_with_size(ctx, piece_cid, *file_size).await;
+    }
+
+    let request = json!({
+        "deal_version": "v2",
+        "provider_id": "1234",
+        "client": "5678",
+        "deal_size_bytes": (1024 * pieces.len()).to_string(),
+        "manifest_hash": url_finder::services::deal_manifest::compute_manifest_hash(manifest_body.as_bytes()),
+        "manifest_location": format!("{}{manifest_path}", ctx.mocks.piece_server_url()),
+        "requirements": {
+            "retrievability_bps": 9500,
+            "bandwidth_mbps": 200,
+            "latency_ms": 150
+        }
+    });
+
+    ctx.app
+        .put(&format!("/deals/{deal_id}"))
+        .authorization_bearer("test-token")
+        .json(&request)
+        .await
+        .assert_status_ok();
+}
+
+async fn load_bms_jobs(ctx: &TestContext, deal_id: &str) -> Vec<StoredDealSliBmsJob> {
+    sqlx::query_as::<_, StoredDealSliBmsJob>(
+        r#"SELECT
+                deal_id,
+                run_id,
+                piece_index,
+                piece_cid,
+                bms_job_id,
+                url_tested,
+                status
+           FROM
+                deal_sli_bms_jobs
+           WHERE
+                deal_id = $1
+           ORDER BY
+                piece_index ASC
+        "#,
+    )
+    .bind(deal_id)
+    .fetch_all(&ctx.dbs.app_pool)
+    .await
+    .expect("BMS jobs should load")
+}
+
+async fn load_run_ids(ctx: &TestContext, deal_id: &str) -> Vec<Uuid> {
+    sqlx::query_scalar(
+        r#"SELECT
+                id
+           FROM
+                deal_sli_runs
+           WHERE
+                deal_id = $1
+        "#,
+    )
+    .bind(deal_id)
+    .fetch_all(&ctx.dbs.app_pool)
+    .await
+    .expect("runs should load")
+}
+
+async fn load_next_run_at(ctx: &TestContext, deal_id: &str) -> DateTime<Utc> {
+    sqlx::query_scalar(
+        r#"SELECT
+                next_run_at
+           FROM
+                deal_sli_target_schedules
+           WHERE
+                deal_id = $1
+        "#,
+    )
+    .bind(deal_id)
+    .fetch_one(&ctx.dbs.app_pool)
+    .await
+    .expect("schedule should load")
+}
+
+fn large_pieces(count: usize) -> Vec<(String, u64)> {
+    (0..count)
+        .map(|i| (format!("baga6ea4large{i}"), LARGE_FILE_SIZE))
+        .collect()
+}
+
+fn as_refs(pieces: &[(String, u64)]) -> Vec<(&str, u64)> {
+    pieces
+        .iter()
+        .map(|(cid, size)| (cid.as_str(), *size))
+        .collect()
+}
+
+#[tokio::test]
+async fn test_scheduler_caps_bms_jobs_per_run() {
+    let ctx = TestContext::new().await;
+    let pieces = large_pieces(5);
+    put_deal_with_pieces(&ctx, "123", &as_refs(&pieces)).await;
+    seed_provider_with_cached_endpoints(&ctx.dbs.app_pool, "1234", &[ctx.mocks.piece_server_url()])
+        .await;
+    let deps = SchedulerDeps::new(&ctx, 3).await;
+
+    let stats = deps.run_once().await;
+
+    assert_eq!(stats.targets_processed, 1);
+    assert_eq!(stats.targets_failed, 0);
+    assert_eq!(stats.bms_jobs_created, 3);
+    let jobs = load_bms_jobs(&ctx, "123").await;
+    assert_eq!(jobs.len(), 3);
+    let piece_indexes = jobs
+        .iter()
+        .map(|job| job.piece_index)
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(piece_indexes.len(), 3);
+    assert!(jobs.iter().all(|job| job.run_id == jobs[0].run_id));
+}
+
+#[tokio::test]
+async fn test_scheduler_creates_one_job_per_eligible_piece_below_cap() {
+    for eligible in 0..=2 {
+        let ctx = TestContext::new().await;
+        let mut pieces = large_pieces(eligible);
+        pieces.push(("baga6ea4small".to_string(), 50_000_000));
+        put_deal_with_pieces(&ctx, "123", &as_refs(&pieces)).await;
+        seed_provider_with_cached_endpoints(
+            &ctx.dbs.app_pool,
+            "1234",
+            &[ctx.mocks.piece_server_url()],
+        )
+        .await;
+        let deps = SchedulerDeps::new(&ctx, 3).await;
+
+        let stats = deps.run_once().await;
+
+        assert_eq!(stats.targets_processed, 1, "eligible {eligible}");
+        assert_eq!(stats.bms_jobs_created, eligible, "eligible {eligible}");
+        assert_eq!(load_bms_jobs(&ctx, "123").await.len(), eligible);
+        // The next iteration reuses this test's database name; free it first.
+        ctx.dbs.app_pool.close().await;
+    }
+}
+
+#[tokio::test]
+async fn test_scheduler_skips_files_too_small_for_bms_range() {
+    let ctx = TestContext::new().await;
+    put_deal_with_pieces(
+        &ctx,
+        "123",
+        &[
+            ("baga6ea4small", 50_000_000),
+            ("baga6ea4exact", BMS_RANGE_SIZE),
+            ("baga6ea4above", BMS_RANGE_SIZE + 1),
+            ("baga6ea4large", LARGE_FILE_SIZE),
+        ],
+    )
+    .await;
+    seed_provider_with_cached_endpoints(&ctx.dbs.app_pool, "1234", &[ctx.mocks.piece_server_url()])
+        .await;
+    let deps = SchedulerDeps::new(&ctx, 3).await;
+
+    let stats = deps.run_once().await;
+
+    assert_eq!(stats.bms_jobs_created, 2);
+    let jobs = load_bms_jobs(&ctx, "123").await;
+    let cids = jobs
+        .iter()
+        .map(|job| job.piece_cid.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(cids, vec!["baga6ea4above", "baga6ea4large"]);
+}
+
+#[tokio::test]
+async fn test_scheduler_spreads_bms_jobs_across_hosts() {
+    let ctx = TestContext::new().await;
+    let pieces = large_pieces(4);
+    put_deal_with_pieces(&ctx, "123", &as_refs(&pieces)).await;
+    let ip_endpoint = ctx.mocks.piece_server_url();
+    let localhost_endpoint = ip_endpoint.replace("127.0.0.1", "localhost");
+    assert_ne!(ip_endpoint, localhost_endpoint);
+    seed_provider_with_cached_endpoints(
+        &ctx.dbs.app_pool,
+        "1234",
+        &[ip_endpoint, localhost_endpoint],
+    )
+    .await;
+    let deps = SchedulerDeps::new(&ctx, 2).await;
+
+    let stats = deps.run_once().await;
+
+    assert_eq!(stats.bms_jobs_created, 2);
+    let jobs = load_bms_jobs(&ctx, "123").await;
+    let hosts = jobs
+        .iter()
+        .map(|job| {
+            reqwest::Url::parse(&job.url_tested)
+                .expect("job URL parses")
+                .host_str()
+                .expect("job URL has host")
+                .to_string()
+        })
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(hosts.len(), 2, "jobs should cover both hosts: {hosts:?}");
+    assert_ne!(jobs[0].piece_index, jobs[1].piece_index);
+}
+
+#[tokio::test]
+async fn test_scheduler_rejects_invalid_worker_count_before_claiming() {
+    let ctx = TestContext::new().await;
+    let pieces = large_pieces(1);
+    put_deal_with_pieces(&ctx, "123", &as_refs(&pieces)).await;
+    let mut deps = SchedulerDeps::new(&ctx, 3).await;
+    let mut config = (*deps.config).clone();
+    config.bms_default_worker_count = i64::from(i32::MAX) + 1;
+    deps.config = Arc::new(config);
+    let due_before = load_next_run_at(&ctx, "123").await;
+
+    let result = run_deal_sli_scheduler_once(
+        &deps.config,
+        &deps.deal_sli_service,
+        &deps.deal_sli_repo,
+        &deps.bms_client,
+        &deps.circuit_breaker,
+    )
+    .await;
+
+    assert!(result.is_err());
+    assert_eq!(load_next_run_at(&ctx, "123").await, due_before);
+}
+
+#[tokio::test]
+async fn test_scheduler_continues_after_one_deal_fails() {
+    let ctx = TestContext::new().await;
+    let pieces = large_pieces(1);
+    put_deal_with_pieces(&ctx, "123", &as_refs(&pieces)).await;
+    put_deal_with_pieces(&ctx, "124", &as_refs(&pieces)).await;
+    seed_provider_with_cached_endpoints(&ctx.dbs.app_pool, "1234", &[ctx.mocks.piece_server_url()])
+        .await;
+    // A cached-endpoint run without an active manifest snapshot is rejected.
+    sqlx::query(
+        r#"UPDATE
+                deal_sli_targets
+           SET
+                active_manifest_snapshot_id = NULL
+           WHERE
+                deal_id = '123'
+        "#,
+    )
+    .execute(&ctx.dbs.app_pool)
+    .await
+    .expect("deal 123 should lose its manifest snapshot");
+    let deps = SchedulerDeps::new(&ctx, 3).await;
+
+    let window_before = next_deal_sli_window_start(Utc::now(), 1, 20).unwrap();
+    let stats = deps.run_once().await;
+    let window_after = next_deal_sli_window_start(Utc::now(), 1, 20).unwrap();
+
+    assert_eq!(stats.targets_processed, 2);
+    assert_eq!(stats.targets_failed, 1);
+    assert_eq!(stats.bms_jobs_created, 1);
+    assert!(load_bms_jobs(&ctx, "123").await.is_empty());
+    assert_eq!(load_bms_jobs(&ctx, "124").await.len(), 1);
+    for deal_id in ["123", "124"] {
+        let next_run_at = load_next_run_at(&ctx, deal_id).await;
+        assert!(
+            next_run_at == window_before || next_run_at == window_after,
+            "deal {deal_id} next_run_at {next_run_at} should be the next window"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_scheduler_schedules_next_run_at_window_start() {
+    let ctx = TestContext::new().await;
+    let pieces = large_pieces(1);
+    put_deal_with_pieces(&ctx, "123", &as_refs(&pieces)).await;
+    seed_provider_with_cached_endpoints(&ctx.dbs.app_pool, "1234", &[ctx.mocks.piece_server_url()])
+        .await;
+    let mut deps = SchedulerDeps::new(&ctx, 3).await;
+    let mut config = (*deps.config).clone();
+    config.deal_sli_interval_days = 2;
+    config.deal_sli_window_utc_hour = 5;
+    deps.config = Arc::new(config);
+
+    let window_before = next_deal_sli_window_start(Utc::now(), 2, 5).unwrap();
+    let stats = deps.run_once().await;
+    let window_after = next_deal_sli_window_start(Utc::now(), 2, 5).unwrap();
+
+    assert_eq!(stats.targets_processed, 1);
+    let next_run_at = load_next_run_at(&ctx, "123").await;
+    assert!(next_run_at == window_before || next_run_at == window_after);
+    assert_eq!(next_run_at.format("%H:%M:%S").to_string(), "05:00:00");
+    assert_eq!(deps.run_once().await.targets_processed, 0);
+}
+
+#[tokio::test]
+async fn test_scheduler_uses_its_own_run_when_manual_run_is_newer() {
+    let ctx = TestContext::new().await;
+    let pieces = large_pieces(1);
+    put_deal_with_pieces(&ctx, "123", &as_refs(&pieces)).await;
+    seed_provider_with_cached_endpoints(&ctx.dbs.app_pool, "1234", &[ctx.mocks.piece_server_url()])
+        .await;
+
+    ctx.app
+        .post("/deals/123/runs")
+        .authorization_bearer("test-token")
+        .await
+        .assert_status_ok();
+    let manual_run_ids = load_run_ids(&ctx, "123").await;
+    assert_eq!(manual_run_ids.len(), 1);
+    let manual_run_id = manual_run_ids[0];
+    // Simulates a manual run that completes after the scheduled run is stored.
+    sqlx::query(
+        r#"UPDATE
+                deal_sli_runs
+           SET
+                completed_at = NOW() + INTERVAL '1 hour'
+           WHERE
+                id = $1
+        "#,
+    )
+    .bind(manual_run_id)
+    .execute(&ctx.dbs.app_pool)
+    .await
+    .expect("manual run should move ahead");
+    let deps = SchedulerDeps::new(&ctx, 3).await;
+
+    let stats = deps.run_once().await;
+
+    assert_eq!(stats.bms_jobs_created, 1);
+    let scheduled_run_id = load_run_ids(&ctx, "123")
+        .await
+        .into_iter()
+        .find(|id| *id != manual_run_id)
+        .expect("scheduler should create its own run");
+    let jobs = load_bms_jobs(&ctx, "123").await;
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].run_id, scheduled_run_id);
 }
