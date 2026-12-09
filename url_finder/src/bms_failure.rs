@@ -8,8 +8,7 @@ use utoipa::ToSchema;
 use crate::bms_client::{BmsFailureCode, BmsJobResponse, WorkerData};
 
 /// Whose fault a failed BMS job was:
-/// - `provider`: the storage provider failed the download. url_finder sends BMS only URLs
-///   that passed its own size-matched check just before.
+/// - `provider`: the storage provider failed the download.
 /// - `infrastructure`: BMS or url_finder failed to run the test.
 /// - `unknown`: the evidence does not point at either side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
