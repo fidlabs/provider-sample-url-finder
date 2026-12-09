@@ -299,8 +299,16 @@ pub struct DealBmsResultResponse {
     pub download_speed_mbps: Option<f64>,
     /// Timeout or BMS error details, when the job failed locally.
     pub error_message: Option<String>,
-    /// Why the job failed: a BMS worker code such as `CONNECT` or `HTTP_STATUS`, or a
-    /// url_finder code such as `JOB_TIMEOUT` or `JOB_CANCELED`. `null` when it did not fail.
+    /// Why the job failed; `null` when it did not fail. The attribution each code gives on
+    /// its own:
+    /// - `provider`: BMS worker codes `CONNECT`, `TIMEOUT`, `HTTP_STATUS`, `BODY`, `EMPTY_BODY`.
+    /// - `infrastructure`: BMS worker codes `WORKER_LATE`, `EXPIRED`; url_finder code `JOB_TIMEOUT`.
+    /// - `unknown`: BMS worker codes `REQUEST_OTHER`, `UNKNOWN`; url_finder codes `JOB_CANCELED`,
+    ///   `JOB_FAILED`, `NO_RESULT`.
+    ///
+    /// The code is the last failed worker's; `failure_attribution` covers all failed workers,
+    /// so it is `unknown` when their codes point at different sides. New codes can be added,
+    /// so treat an unlisted code as `unknown`.
     #[schema(example = "HTTP_STATUS")]
     pub failure_code: Option<String>,
     /// Whose fault the failure was. `null` when the job did not fail, is pending,
