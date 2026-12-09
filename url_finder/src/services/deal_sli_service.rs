@@ -9,6 +9,7 @@ use crate::{
         DealPieceTarget, DealPorepSliResponse, DealSliRequirements, DealTargetResponse,
         DealTargetUpsertRequest, DealVersion, MeasurementState,
     },
+    bms_failure::FailureAttribution,
     config::Config,
     http_client::build_client,
     repository::{
@@ -795,6 +796,11 @@ fn map_bms_result(result: DealSliBmsJob) -> DealBmsResultResponse {
             .as_ref()
             .and_then(bigdecimal_to_f64),
         error_message: result.error_message,
+        failure_code: result.failure_code,
+        failure_attribution: result
+            .failure_attribution
+            .as_deref()
+            .map(FailureAttribution::from_db),
         completed_at: result.completed_at,
     }
 }

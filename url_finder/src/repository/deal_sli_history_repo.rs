@@ -64,6 +64,11 @@ pub struct DealSliBmsAggregate {
     pub run_id: Uuid,
     pub min_download_speed_mbps: Option<BigDecimal>,
     pub max_ttfb_ms: Option<BigDecimal>,
+    pub total_jobs: i64,
+    pub completed_jobs: i64,
+    pub failed_jobs: i64,
+    /// Distinct attributions of the failed jobs; a job without a stored attribution counts as unknown.
+    pub failed_attributions: Option<Vec<String>>,
 }
 
 impl DealSliRepository {
@@ -229,6 +234,8 @@ impl DealSliRepository {
                     jobs.ttfb_ms,
                     jobs.download_speed_mbps,
                     jobs.error_message,
+                    jobs.failure_code,
+                    jobs.failure_attribution,
                     jobs.created_at,
                     jobs.completed_at
                FROM
@@ -250,6 +257,8 @@ impl DealSliRepository {
                         ttfb_ms,
                         download_speed_mbps,
                         error_message,
+                        failure_code,
+                        failure_attribution,
                         created_at,
                         completed_at
                     FROM
@@ -292,7 +301,29 @@ impl DealSliRepository {
                     ) AS min_download_speed_mbps,
                     MAX(jobs.ttfb_ms) FILTER (
                         WHERE jobs.status = 'Completed'
-                    ) AS max_ttfb_ms
+                    ) AS max_ttfb_ms,
+                    COUNT(jobs.id) AS "total_jobs!",
+                    COUNT(jobs.id) FILTER (
+                        WHERE jobs.status = 'Completed'
+                            AND jobs.failure_attribution IS NULL
+                            AND jobs.download_speed_mbps IS NOT NULL
+                    ) AS "completed_jobs!",
+                    COUNT(jobs.id) FILTER (
+                        WHERE jobs.completed_at IS NOT NULL
+                            AND NOT (
+                                jobs.status = 'Completed'
+                                AND jobs.failure_attribution IS NULL
+                                AND jobs.download_speed_mbps IS NOT NULL
+                            )
+                    ) AS "failed_jobs!",
+                    ARRAY_AGG(DISTINCT COALESCE(jobs.failure_attribution, 'unknown')) FILTER (
+                        WHERE jobs.completed_at IS NOT NULL
+                            AND NOT (
+                                jobs.status = 'Completed'
+                                AND jobs.failure_attribution IS NULL
+                                AND jobs.download_speed_mbps IS NOT NULL
+                            )
+                    ) AS failed_attributions
                FROM
                     UNNEST($2::uuid[]) AS requested(run_id)
                LEFT JOIN deal_sli_bms_jobs jobs
@@ -336,6 +367,8 @@ impl DealSliRepository {
                     ttfb_ms,
                     download_speed_mbps,
                     error_message,
+                    failure_code,
+                    failure_attribution,
                     created_at,
                     completed_at
                FROM

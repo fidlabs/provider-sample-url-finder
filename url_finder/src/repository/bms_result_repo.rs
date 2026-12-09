@@ -5,7 +5,7 @@ use sqlx::types::BigDecimal;
 use std::str::FromStr;
 use uuid::Uuid;
 
-use crate::{repository::HistoryCursorBoundary, types::ProviderId};
+use crate::{bms_failure::BmsJobFailure, repository::HistoryCursorBoundary, types::ProviderId};
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct BmsBandwidthResult {
@@ -199,6 +199,7 @@ impl BmsBandwidthResultRepository {
         .await?)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn update_completed(
         &self,
         job_id: Uuid,
@@ -207,6 +208,7 @@ impl BmsBandwidthResultRepository {
         head_avg_ms: Option<f64>,
         ttfb_ms: Option<f64>,
         download_speed_mbps: Option<f64>,
+        failure: Option<BmsJobFailure>,
     ) -> Result<()> {
         let ping = f64_to_bigdecimal(ping_avg_ms);
         let head = f64_to_bigdecimal(head_avg_ms);
@@ -222,6 +224,8 @@ impl BmsBandwidthResultRepository {
                     head_avg_ms = $4,
                     ttfb_ms = $5,
                     download_speed_mbps = $6,
+                    failure_code = $7,
+                    failure_attribution = $8,
                     completed_at = NOW()
                WHERE
                     bms_job_id = $1
@@ -231,7 +235,9 @@ impl BmsBandwidthResultRepository {
             ping,
             head,
             ttfb,
-            speed
+            speed,
+            failure.map(|failure| failure.code.as_str()),
+            failure.map(|failure| failure.attribution.as_str())
         )
         .execute(&self.pool)
         .await?;

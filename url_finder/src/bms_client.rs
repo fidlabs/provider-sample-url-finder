@@ -38,12 +38,50 @@ pub struct BmsJobDetails {
     pub size_mb: Option<i64>,
 }
 
+/// Why a BMS worker download failed, as BMS reports it in `download.code`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum BmsFailureCode {
+    WorkerLate,
+    Timeout,
+    Connect,
+    HttpStatus,
+    Body,
+    EmptyBody,
+    RequestOther,
+    Expired,
+    #[serde(other)]
+    Unknown,
+}
+
+impl BmsFailureCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::WorkerLate => "WORKER_LATE",
+            Self::Timeout => "TIMEOUT",
+            Self::Connect => "CONNECT",
+            Self::HttpStatus => "HTTP_STATUS",
+            Self::Body => "BODY",
+            Self::EmptyBody => "EMPTY_BODY",
+            Self::RequestOther => "REQUEST_OTHER",
+            Self::Expired => "EXPIRED",
+            Self::Unknown => "UNKNOWN",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct DownloadResult {
     pub download_speed: Option<f64>,
     pub time_to_first_byte_ms: Option<f64>,
     pub total_bytes: Option<i64>,
     pub elapsed_secs: Option<f64>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub code: Option<BmsFailureCode>,
+    #[serde(default)]
+    pub http_status: Option<u16>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -62,6 +100,8 @@ pub struct HeadResult {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct WorkerData {
+    #[serde(default)]
+    pub is_success: Option<bool>,
     pub download: Option<DownloadResult>,
     pub ping: Option<PingResult>,
     pub head: Option<HeadResult>,

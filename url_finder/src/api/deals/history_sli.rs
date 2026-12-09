@@ -19,6 +19,7 @@ use crate::{
         ApiResponse, ErrorCode, ErrorResponse, bad_request_with_code,
         internal_server_error_with_code, not_found_with_code, ok_response,
     },
+    bms_failure::{FailureAttribution, merge_attributions},
     repository::{
         DealSliBmsAggregate, DealSliBmsJob, DealSliHistoryPieceResult, DealSliHistoryRun,
     },
@@ -136,6 +137,22 @@ pub struct DealSliRunResponse {
     pub bms_results: Vec<DealSliBmsHistoryResponse>,
     /// Continue from this cursor on the run's `/bms` endpoint.
     pub bms_next_cursor: Option<String>,
+    /// Outcome of all BMS jobs of this run; `null` when the run has no BMS jobs.
+    pub bms_outcome: Option<DealSliBmsOutcomeResponse>,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct DealSliBmsOutcomeResponse {
+    /// Completed jobs with a stored download measurement, the jobs that feed `porep_slis`.
+    #[schema(example = 2)]
+    pub completed_jobs: u32,
+    /// Finished jobs without a stored measurement, including url_finder timeouts.
+    /// Pending jobs are in neither count.
+    #[schema(example = 1)]
+    pub failed_jobs: u32,
+    /// Whose fault the failed jobs were: their shared attribution, or `unknown`
+    /// when they differ. `null` when no job failed.
+    pub failure_attribution: Option<FailureAttribution>,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -155,6 +172,13 @@ pub struct DealSliBmsHistoryResponse {
     pub ttfb_ms: Option<f64>,
     pub download_speed_mbps: Option<f64>,
     pub error_message: Option<String>,
+    /// Why the job failed: a BMS worker code such as `CONNECT` or `HTTP_STATUS`, or a
+    /// url_finder code such as `JOB_TIMEOUT` or `JOB_CANCELED`. `null` when it did not fail.
+    #[schema(example = "HTTP_STATUS")]
+    pub failure_code: Option<String>,
+    /// Whose fault the failure was. `null` when the job did not fail, is pending,
+    /// or finished before url_finder recorded attribution.
+    pub failure_attribution: Option<FailureAttribution>,
     pub created_at: DateTime<Utc>,
     pub completed_at: Option<DateTime<Utc>>,
 }
@@ -369,6 +393,11 @@ fn map_bms_result(result: DealSliBmsJob) -> DealSliBmsHistoryResponse {
             .as_ref()
             .and_then(bigdecimal_to_f64),
         error_message: result.error_message,
+        failure_code: result.failure_code,
+        failure_attribution: result
+            .failure_attribution
+            .as_deref()
+            .map(FailureAttribution::from_db),
         created_at: result.created_at,
         completed_at: result.completed_at,
     }
@@ -401,6 +430,7 @@ fn map_run(
             )
         })
         .unwrap_or((None, None));
+    let bms_outcome = bms_data.aggregate.as_ref().and_then(map_bms_outcome);
     let porep_slis = map_porep_sli_aggregates(
         run.retrievability_percent.as_ref(),
         min_download_speed_mbps,
@@ -451,6 +481,25 @@ fn map_run(
         porep_slis,
         bms_results: bms_data.preview.into_iter().map(map_bms_result).collect(),
         bms_next_cursor,
+        bms_outcome,
+    })
+}
+
+fn map_bms_outcome(aggregate: &DealSliBmsAggregate) -> Option<DealSliBmsOutcomeResponse> {
+    if aggregate.total_jobs == 0 {
+        return None;
+    }
+    let failure_attribution = merge_attributions(
+        aggregate
+            .failed_attributions
+            .iter()
+            .flatten()
+            .map(|value| FailureAttribution::from_db(value)),
+    );
+    Some(DealSliBmsOutcomeResponse {
+        completed_jobs: aggregate.completed_jobs as u32,
+        failed_jobs: aggregate.failed_jobs as u32,
+        failure_attribution,
     })
 }
 

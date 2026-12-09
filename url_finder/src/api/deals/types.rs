@@ -4,7 +4,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use utoipa::{IntoParams, ToSchema};
 
-use crate::types::{ErrorCode as UrlErrorCode, ResultCode};
+use crate::{
+    bms_failure::FailureAttribution,
+    types::{ErrorCode as UrlErrorCode, ResultCode},
+};
 
 #[derive(Debug, Clone, Deserialize, ToSchema, IntoParams)]
 pub struct DealPath {
@@ -296,6 +299,13 @@ pub struct DealBmsResultResponse {
     pub download_speed_mbps: Option<f64>,
     /// Timeout or BMS error details, when the job failed locally.
     pub error_message: Option<String>,
+    /// Why the job failed: a BMS worker code such as `CONNECT` or `HTTP_STATUS`, or a
+    /// url_finder code such as `JOB_TIMEOUT` or `JOB_CANCELED`. `null` when it did not fail.
+    #[schema(example = "HTTP_STATUS")]
+    pub failure_code: Option<String>,
+    /// Whose fault the failure was. `null` when the job did not fail, is pending,
+    /// or finished before url_finder recorded attribution.
+    pub failure_attribution: Option<FailureAttribution>,
     /// Completion timestamp when the BMS job reached a terminal state.
     pub completed_at: Option<DateTime<Utc>>,
 }

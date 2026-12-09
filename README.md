@@ -147,6 +147,33 @@ completed jobs for the run, including jobs beyond the embedded first page:
 - `latency_ms`: maximum completed BMS TTFB, rounded up.
 - `indexing_pct`: `null`, because indexing is not measured.
 
+A failed BMS job carries `failure_code` and `failure_attribution`; both are
+`null` when the job did not fail. A job fails when it does not finish as
+`Completed` with at least one successful worker download. The stored metrics
+come from the first worker of the last completed subjob, so a job that did not
+fail can still have no download speed. `failure_code` is
+a BMS worker code (`WORKER_LATE`, `TIMEOUT`, `CONNECT`, `HTTP_STATUS`, `BODY`,
+`EMPTY_BODY`, `REQUEST_OTHER`, `EXPIRED`, `UNKNOWN`) or a url_finder code
+(`JOB_TIMEOUT`, `JOB_CANCELED`, `JOB_FAILED`, `NO_RESULT`). For a BMS that
+sends only the error text, url_finder derives the code from its prefix.
+`failure_attribution` is `provider`, `infrastructure`, or `unknown`:
+
+- `provider`: `CONNECT`, `TIMEOUT`, `HTTP_STATUS`, `BODY`, `EMPTY_BODY`. Deal
+  SLI sends BMS only URLs that passed its own size-matched check just before.
+- `infrastructure`: `WORKER_LATE`, `EXPIRED`, `JOB_TIMEOUT`.
+- `unknown`: any other code, or workers that failed with both provider and
+  infrastructure codes.
+
+Jobs that finished before url_finder recorded attribution keep `null` in both
+fields.
+
+Each deal run also has `bms_outcome`, or `null` when the run has no BMS jobs.
+`completed_jobs` are completed jobs with a stored download speed, the jobs that
+feed the PoRep values. `failed_jobs` are all other finished jobs; pending jobs
+are in neither count. `failure_attribution` is the failed jobs' shared
+attribution, or `unknown` when they differ or a failed job has none stored.
+These fields do not change `measurement_state`, `result_code`, or `porep_slis`.
+
 The run's `avg_response_time_ms` is the ranged-GET check duration and is separate
 from BMS TTFB. SLI requirements on a registered target are requirements, not
 measurement results. A historical run retains its manifest snapshot ID and

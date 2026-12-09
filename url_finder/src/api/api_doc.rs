@@ -1,4 +1,5 @@
 use crate::api_response::ErrorResponse;
+use crate::bms_failure::FailureAttribution;
 use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
 use utoipa::{Modify, OpenApi};
 
@@ -153,6 +154,8 @@ The `/url/*` endpoints remain fully backward compatible.
             DealBmsHistoryResponse,
             DealSliRunResponse,
             DealSliBmsHistoryResponse,
+            DealSliBmsOutcomeResponse,
+            FailureAttribution,
             DealSliPieceResultResponse,
 
             // Misc

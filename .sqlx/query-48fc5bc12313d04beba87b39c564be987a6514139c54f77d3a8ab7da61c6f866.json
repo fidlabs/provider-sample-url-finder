@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "INSERT INTO\n                    deal_sli_bms_jobs (\n                        deal_id,\n                        run_id,\n                        piece_index,\n                        piece_cid,\n                        bms_job_id,\n                        url_tested,\n                        routing_key,\n                        worker_count,\n                        status\n                    )\n               VALUES\n                    ($1, $2, $3, $4, $5, $6, $7, $8, $9)\n               ON CONFLICT (bms_job_id) DO UPDATE SET\n                    status = EXCLUDED.status\n               RETURNING\n                    id,\n                    deal_id,\n                    run_id,\n                    piece_index,\n                    piece_cid,\n                    bms_job_id,\n                    url_tested,\n                    routing_key,\n                    worker_count,\n                    status,\n                    ping_avg_ms,\n                    head_avg_ms,\n                    ttfb_ms,\n                    download_speed_mbps,\n                    error_message,\n                    created_at,\n                    completed_at\n            ",
+  "query": "SELECT\n                    id,\n                    deal_id,\n                    run_id,\n                    piece_index,\n                    piece_cid,\n                    bms_job_id,\n                    url_tested,\n                    routing_key,\n                    worker_count,\n                    status,\n                    ping_avg_ms,\n                    head_avg_ms,\n                    ttfb_ms,\n                    download_speed_mbps,\n                    error_message,\n                    failure_code,\n                    failure_attribution,\n                    created_at,\n                    completed_at\n               FROM\n                    deal_sli_bms_jobs\n               WHERE\n                    run_id = $1\n               ORDER BY\n                    piece_index ASC,\n                    created_at ASC,\n                    id ASC\n            ",
   "describe": {
     "columns": [
       {
@@ -80,26 +80,28 @@
       },
       {
         "ordinal": 15,
+        "name": "failure_code",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 16,
+        "name": "failure_attribution",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 17,
         "name": "created_at",
         "type_info": "Timestamptz"
       },
       {
-        "ordinal": 16,
+        "ordinal": 18,
         "name": "completed_at",
         "type_info": "Timestamptz"
       }
     ],
     "parameters": {
       "Left": [
-        "Text",
-        "Uuid",
-        "Int4",
-        "Text",
-        "Uuid",
-        "Text",
-        "Varchar",
-        "Int4",
-        "Varchar"
+        "Uuid"
       ]
     },
     "nullable": [
@@ -118,9 +120,11 @@
       true,
       true,
       true,
+      true,
+      true,
       false,
       true
     ]
   },
-  "hash": "72b38813e13c175852e4a6138bf95eef63dbaf8af2db16f3ab32966f610bc2c7"
+  "hash": "48fc5bc12313d04beba87b39c564be987a6514139c54f77d3a8ab7da61c6f866"
 }

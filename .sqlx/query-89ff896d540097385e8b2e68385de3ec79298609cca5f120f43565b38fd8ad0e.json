@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT\n                    id,\n                    deal_id,\n                    run_id,\n                    piece_index,\n                    piece_cid,\n                    bms_job_id,\n                    url_tested,\n                    routing_key,\n                    worker_count,\n                    status,\n                    ping_avg_ms,\n                    head_avg_ms,\n                    ttfb_ms,\n                    download_speed_mbps,\n                    error_message,\n                    created_at,\n                    completed_at\n               FROM\n                    deal_sli_bms_jobs\n               WHERE\n                    status = 'Pending'\n               ORDER BY\n                    created_at ASC,\n                    id ASC\n            ",
+  "query": "SELECT\n                    id,\n                    deal_id,\n                    run_id,\n                    piece_index,\n                    piece_cid,\n                    bms_job_id,\n                    url_tested,\n                    routing_key,\n                    worker_count,\n                    status,\n                    ping_avg_ms,\n                    head_avg_ms,\n                    ttfb_ms,\n                    download_speed_mbps,\n                    error_message,\n                    failure_code,\n                    failure_attribution,\n                    created_at,\n                    completed_at\n               FROM\n                    deal_sli_bms_jobs\n               WHERE\n                    status = 'Pending'\n               ORDER BY\n                    created_at ASC,\n                    id ASC\n            ",
   "describe": {
     "columns": [
       {
@@ -80,11 +80,21 @@
       },
       {
         "ordinal": 15,
+        "name": "failure_code",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 16,
+        "name": "failure_attribution",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 17,
         "name": "created_at",
         "type_info": "Timestamptz"
       },
       {
-        "ordinal": 16,
+        "ordinal": 18,
         "name": "completed_at",
         "type_info": "Timestamptz"
       }
@@ -108,9 +118,11 @@
       true,
       true,
       true,
+      true,
+      true,
       false,
       true
     ]
   },
-  "hash": "f5d34cb99e727c753f91eadc81ae1cbb8fa6d6f827f7f15176010091f6d993f6"
+  "hash": "89ff896d540097385e8b2e68385de3ec79298609cca5f120f43565b38fd8ad0e"
 }
