@@ -37,6 +37,24 @@ fn parse_positive_i64_or_default(env_var: &str, default: i64) -> i64 {
     }
 }
 
+fn parse_utc_hour_or_default(env_var: &str, default: u32) -> u32 {
+    utc_hour_or_default(env_var, env::var(env_var).ok(), default)
+}
+
+fn utc_hour_or_default(env_var: &str, value: Option<String>, default: u32) -> u32 {
+    assert!(default <= 23, "default must be a UTC hour 0-23");
+    let Some(raw) = value else {
+        return default;
+    };
+    match raw.trim().parse::<u32>() {
+        Ok(hour) if hour <= 23 => hour,
+        _ => {
+            warn!("{env_var}='{raw}' is not a UTC hour 0-23, defaulting to {default}");
+            default
+        }
+    }
+}
+
 fn require_non_empty_env_value(env_var: &str, value: String) -> String {
     assert!(!value.trim().is_empty(), "{env_var} must not be empty");
     value
@@ -69,6 +87,9 @@ pub struct Config {
     pub auth_token: String,
     pub bms_default_worker_count: i64,
     pub bms_test_interval_days: i64,
+    pub deal_sli_interval_days: i64,
+    pub deal_sli_window_utc_hour: u32,
+    pub deal_sli_bms_jobs_per_run: i64,
     pub max_concurrent_providers: usize,
 }
 
@@ -102,6 +123,12 @@ impl Config {
             auth_token: read_auth_token(),
             bms_default_worker_count: parse_positive_i64_or_default("BMS_WORKER_COUNT", 10),
             bms_test_interval_days: parse_positive_i64_or_default("BMS_TEST_INTERVAL_DAYS", 7),
+            deal_sli_interval_days: parse_positive_i64_or_default("DEAL_SLI_INTERVAL_DAYS", 1),
+            deal_sli_window_utc_hour: parse_utc_hour_or_default("DEAL_SLI_WINDOW_UTC_HOUR", 20),
+            deal_sli_bms_jobs_per_run: parse_positive_i64_or_default(
+                "DEAL_SLI_BMS_JOBS_PER_RUN",
+                3,
+            ),
             max_concurrent_providers: env::var("MAX_CONCURRENT_PROVIDERS")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
@@ -127,6 +154,9 @@ impl Config {
             auth_token: "test-token".to_string(),
             bms_default_worker_count: 10,
             bms_test_interval_days: 7,
+            deal_sli_interval_days: 1,
+            deal_sli_window_utc_hour: 20,
+            deal_sli_bms_jobs_per_run: 3,
             max_concurrent_providers: 10,
         }
     }
@@ -134,7 +164,23 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_AUTH_TOKEN, auth_token_or_default, require_non_empty_env_value};
+    use super::{
+        DEFAULT_AUTH_TOKEN, auth_token_or_default, require_non_empty_env_value, utc_hour_or_default,
+    };
+
+    #[test]
+    fn utc_hour_accepts_0_to_23() {
+        assert_eq!(utc_hour_or_default("H", Some("0".to_string()), 20), 0);
+        assert_eq!(utc_hour_or_default("H", Some("23".to_string()), 20), 23);
+        assert_eq!(utc_hour_or_default("H", None, 20), 20);
+    }
+
+    #[test]
+    fn utc_hour_falls_back_on_invalid_values() {
+        for raw in ["24", "-1", "abc", ""] {
+            assert_eq!(utc_hour_or_default("H", Some(raw.to_string()), 20), 20);
+        }
+    }
 
     #[test]
     fn accepts_non_empty_env_value() {

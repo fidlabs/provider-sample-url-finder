@@ -166,6 +166,22 @@ impl BmsClient {
     }
 
     pub fn is_job_finished(status: &str) -> bool {
-        matches!(status, "Completed" | "Failed" | "Cancelled")
+        // BMS reports canceled jobs as "Canceled".
+        matches!(status, "Completed" | "Failed" | "Canceled" | "Cancelled")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BmsClient;
+
+    #[test]
+    fn terminal_statuses_are_finished() {
+        for status in ["Completed", "Failed", "Canceled", "Cancelled"] {
+            assert!(BmsClient::is_job_finished(status), "{status}");
+        }
+        for status in ["Pending", "Processing", "Running"] {
+            assert!(!BmsClient::is_job_finished(status), "{status}");
+        }
     }
 }

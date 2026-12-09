@@ -61,6 +61,12 @@ The latest response reports deal state, retrievability, manifest size matching,
 piece counts, a working URL when one was found, and BMS-derived PoRep SLI values
 when bandwidth jobs have completed.
 
+The scheduler measures each registered deal every `DEAL_SLI_INTERVAL_DAYS` days
+in one shared window that starts at `DEAL_SLI_WINDOW_UTC_HOUR` (UTC). A new
+target runs once right away, then joins the window. Each scheduled run creates
+at most `DEAL_SLI_BMS_JOBS_PER_RUN` BMS jobs. It picks them from size-matched
+pieces larger than the 100 MiB BMS download range, one per endpoint host first.
+
 ## API Overview
 
 Swagger is the source of truth for request and response fields. The main API

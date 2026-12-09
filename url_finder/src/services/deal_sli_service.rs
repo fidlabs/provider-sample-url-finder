@@ -139,6 +139,16 @@ impl DealSliService {
         &self,
         deal_id: &str,
     ) -> std::result::Result<DealLatestMeasurementResponse, DealSliServiceError> {
+        let run = self.create_completed_run(deal_id).await?;
+        Ok(map_latest_response(run, vec![]))
+    }
+
+    /// Runs a measurement and returns the stored run, so callers can use its id
+    /// instead of re-reading "latest", which a concurrent run may have replaced.
+    pub async fn create_completed_run(
+        &self,
+        deal_id: &str,
+    ) -> std::result::Result<DealSliLatestRun, DealSliServiceError> {
         validate_deal_id(deal_id)?;
 
         let run_target = self.repo.get_run_target(deal_id).await?.ok_or_else(|| {
@@ -171,7 +181,7 @@ impl DealSliService {
             }
         };
 
-        Ok(map_latest_response(latest, vec![]))
+        Ok(latest)
     }
 
     async fn run_cached_endpoint_measurement(
