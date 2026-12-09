@@ -7,6 +7,7 @@ pub mod api_response;
 pub mod auth;
 pub mod background;
 pub mod bms_client;
+pub mod bms_failure;
 pub mod car_header;
 mod cid_contact;
 pub mod circuit_breaker;

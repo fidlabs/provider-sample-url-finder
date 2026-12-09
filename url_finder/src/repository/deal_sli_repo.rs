@@ -6,7 +6,7 @@ use sqlx::PgPool;
 use sqlx::types::BigDecimal;
 use uuid::Uuid;
 
-use crate::{ErrorCode, ResultCode};
+use crate::{ErrorCode, ResultCode, bms_failure::BmsJobFailure};
 
 #[derive(Clone)]
 pub struct DealSliRepository {
@@ -236,6 +236,8 @@ pub struct DealSliBmsJob {
     pub ttfb_ms: Option<BigDecimal>,
     pub download_speed_mbps: Option<BigDecimal>,
     pub error_message: Option<String>,
+    pub failure_code: Option<String>,
+    pub failure_attribution: Option<String>,
     pub created_at: DateTime<Utc>,
     pub completed_at: Option<DateTime<Utc>>,
 }
@@ -249,6 +251,7 @@ pub struct DealSliBmsJobCompletion<'a> {
     pub ttfb_ms: Option<f64>,
     pub download_speed_mbps: Option<f64>,
     pub error_message: Option<&'a str>,
+    pub failure: Option<BmsJobFailure>,
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -1087,6 +1090,8 @@ impl DealSliRepository {
                     ttfb_ms,
                     download_speed_mbps,
                     error_message,
+                    failure_code,
+                    failure_attribution,
                     created_at,
                     completed_at
             "#,
@@ -1123,6 +1128,8 @@ impl DealSliRepository {
                     ttfb_ms,
                     download_speed_mbps,
                     error_message,
+                    failure_code,
+                    failure_attribution,
                     created_at,
                     completed_at
                FROM
@@ -1157,6 +1164,8 @@ impl DealSliRepository {
                     ttfb_ms,
                     download_speed_mbps,
                     error_message,
+                    failure_code,
+                    failure_attribution,
                     created_at,
                     completed_at
                FROM
@@ -1193,6 +1202,8 @@ impl DealSliRepository {
                     ttfb_ms = $5,
                     download_speed_mbps = $6,
                     error_message = $7,
+                    failure_code = $8,
+                    failure_attribution = $9,
                     completed_at = NOW()
                WHERE
                     bms_job_id = $1
@@ -1203,7 +1214,9 @@ impl DealSliRepository {
             head,
             ttfb,
             speed,
-            update.error_message
+            update.error_message,
+            update.failure.map(|failure| failure.code.as_str()),
+            update.failure.map(|failure| failure.attribution.as_str())
         )
         .execute(&self.pool)
         .await?;

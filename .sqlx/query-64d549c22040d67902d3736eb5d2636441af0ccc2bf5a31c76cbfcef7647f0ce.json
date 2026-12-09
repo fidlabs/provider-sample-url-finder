@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE\n                    bms_bandwidth_results\n               SET\n                    status = $2,\n                    ping_avg_ms = $3,\n                    head_avg_ms = $4,\n                    ttfb_ms = $5,\n                    download_speed_mbps = $6,\n                    failure_code = $7,\n                    failure_attribution = $8,\n                    completed_at = NOW()\n               WHERE\n                    bms_job_id = $1\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Varchar",
+        "Numeric",
+        "Numeric",
+        "Numeric",
+        "Numeric",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "64d549c22040d67902d3736eb5d2636441af0ccc2bf5a31c76cbfcef7647f0ce"
+}

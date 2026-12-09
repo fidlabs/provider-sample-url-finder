@@ -13,6 +13,7 @@ use tracing::{debug, error, info, warn};
 use super::bms_scheduler::extract_results_from_job;
 use crate::{
     bms_client::BmsClient,
+    bms_failure::{BmsJobFailure, FailureCode, job_failure},
     circuit_breaker::CircuitBreaker,
     config::Config,
     repository::{
@@ -140,6 +141,7 @@ pub async fn run_deal_sli_bms_result_poller_once(
                     ttfb_ms: None,
                     download_speed_mbps: None,
                     error_message: Some(&error_message),
+                    failure: Some(BmsJobFailure::new(FailureCode::JobTimeout)),
                 })
                 .await?;
             completed_jobs += 1;
@@ -170,6 +172,7 @@ pub async fn run_deal_sli_bms_result_poller_once(
                             ttfb_ms,
                             download_speed_mbps,
                             error_message: None,
+                            failure: job_failure(&job_response),
                         })
                         .await?;
                     completed_jobs += 1;

@@ -37,6 +37,9 @@ struct StoredCompletedDealSliBmsJob {
     head_avg_ms: Option<f64>,
     ttfb_ms: Option<f64>,
     download_speed_mbps: Option<f64>,
+    error_message: Option<String>,
+    failure_code: Option<String>,
+    failure_attribution: Option<String>,
     completed_at: Option<DateTime<Utc>>,
 }
 
@@ -330,6 +333,9 @@ async fn test_deal_sli_bms_result_poller_stores_completed_job_metrics() {
                 head_avg_ms::float8 AS head_avg_ms,
                 ttfb_ms::float8 AS ttfb_ms,
                 download_speed_mbps::float8 AS download_speed_mbps,
+                error_message,
+                failure_code,
+                failure_attribution,
                 completed_at
            FROM
                 deal_sli_bms_jobs
@@ -374,7 +380,9 @@ async fn test_deal_sli_bms_result_poller_stores_completed_job_metrics() {
                     "head_avg_ms": 50.0,
                     "ttfb_ms": 100.0,
                     "download_speed_mbps": 500.0,
-                    "error_message": null
+                    "error_message": null,
+                    "failure_code": null,
+                    "failure_attribution": null
                 }
             ]
         })
@@ -386,11 +394,53 @@ async fn test_deal_sli_bms_result_poller_stores_completed_job_metrics() {
             .is_some(),
         "completed BMS result should include completed_at"
     );
+
+    let history_body: Value = ctx.app.get("/deals/123/history/sli").await.json();
+    assert_eq!(
+        only_history_run(&history_body)["bms_outcome"],
+        json!({"completed_jobs": 1, "failed_jobs": 0, "failure_attribution": null})
+    );
+
+    // A row stored before attribution existed: Completed, but no worker measured.
+    sqlx::query(
+        r#"UPDATE
+                deal_sli_bms_jobs
+           SET
+                ttfb_ms = NULL,
+                download_speed_mbps = NULL
+           WHERE
+                bms_job_id = $1
+        "#,
+    )
+    .bind(bms_job_id)
+    .execute(&ctx.dbs.app_pool)
+    .await
+    .expect("BMS job should update");
+    let history_body: Value = ctx.app.get("/deals/123/history/sli").await.json();
+    assert_eq!(
+        only_history_run(&history_body)["bms_outcome"],
+        json!({"completed_jobs": 0, "failed_jobs": 1, "failure_attribution": "unknown"})
+    );
+}
+
+fn only_history_run(history_body: &Value) -> Value {
+    let runs = history_body["data"]
+        .as_object()
+        .expect("history data should be an object")
+        .values()
+        .flat_map(|runs| runs.as_array().expect("day should hold runs").clone())
+        .collect::<Vec<_>>();
+    assert_eq!(runs.len(), 1);
+    runs[0].clone()
 }
 
 #[tokio::test]
 async fn test_deal_sli_bms_result_poller_stores_failed_or_cancelled_job_without_fake_metrics() {
-    for terminal_status in ["Failed", "Canceled", "Cancelled"] {
+    for (terminal_status, failure_code) in [
+        ("Failed", "JOB_FAILED"),
+        ("Canceled", "JOB_CANCELED"),
+        ("Cancelled", "JOB_CANCELED"),
+    ] {
         let ctx = TestContext::new().await;
         let request = deal_request_with_manifest(&ctx).await;
 
@@ -490,7 +540,9 @@ async fn test_deal_sli_bms_result_poller_stores_failed_or_cancelled_job_without_
                         "ping_avg_ms": null,
                         "head_avg_ms": null,
                         "ttfb_ms": null,
-                        "download_speed_mbps": null
+                        "download_speed_mbps": null,
+                        "failure_code": failure_code,
+                        "failure_attribution": "unknown"
                     }
                 ]
             })
@@ -586,6 +638,9 @@ async fn test_deal_sli_bms_result_poller_marks_stale_pending_job_timeout() {
                 head_avg_ms::float8 AS head_avg_ms,
                 ttfb_ms::float8 AS ttfb_ms,
                 download_speed_mbps::float8 AS download_speed_mbps,
+                error_message,
+                failure_code,
+                failure_attribution,
                 completed_at
            FROM
                 deal_sli_bms_jobs
@@ -599,11 +654,166 @@ async fn test_deal_sli_bms_result_poller_marks_stale_pending_job_timeout() {
     .expect("timed out BMS job should load");
 
     assert_eq!(row.status, "Timeout");
+    assert_eq!(row.failure_code.as_deref(), Some("JOB_TIMEOUT"));
+    assert_eq!(row.failure_attribution.as_deref(), Some("infrastructure"));
     assert!(row.ping_avg_ms.is_none());
     assert!(row.head_avg_ms.is_none());
     assert!(row.ttfb_ms.is_none());
     assert!(row.download_speed_mbps.is_none());
     assert!(row.completed_at.is_some());
+}
+
+#[tokio::test]
+async fn test_deal_sli_bms_result_poller_stores_provider_failure_and_history_outcome() {
+    let ctx = TestContext::new().await;
+    let request = deal_request_with_manifest(&ctx).await;
+
+    ctx.app
+        .put("/deals/123")
+        .authorization_bearer("test-token")
+        .json(&request)
+        .await
+        .assert_status_ok();
+
+    ctx.mocks
+        .setup_piece_retrieval_mock("baga6ea4seaq", true)
+        .await;
+    ctx.mocks
+        .setup_piece_retrieval_mock("baga6ea4sear", false)
+        .await;
+    seed_provider_with_cached_endpoints(&ctx.dbs.app_pool, "1234", &[ctx.mocks.piece_server_url()])
+        .await;
+
+    let bms_mock = MockServer::start().await;
+    let bms_job_id = Uuid::new_v4();
+    Mock::given(method("POST"))
+        .and(path("/jobs"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": bms_job_id,
+            "status": "Pending",
+            "url": format!("{}/piece/baga6ea4seaq", ctx.mocks.piece_server_url()),
+            "routing_key": "us_east"
+        })))
+        .expect(1)
+        .mount(&bms_mock)
+        .await;
+    // One worker from a BMS that sends only the error text, one from a BMS that sends codes.
+    Mock::given(method("GET"))
+        .and(path(format!("/jobs/{bms_job_id}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": bms_job_id,
+            "status": "Completed",
+            "url": format!("{}/piece/baga6ea4seaq", ctx.mocks.piece_server_url()),
+            "routing_key": "us_east",
+            "details": {"worker_count": 10, "size_mb": 100},
+            "sub_jobs": [
+                {
+                    "id": Uuid::new_v4(),
+                    "status": "Completed",
+                    "worker_data": [
+                        {
+                            "is_success": false,
+                            "download": {"error": "RequestFailed: 404 Not Found"}
+                        },
+                        {
+                            "is_success": false,
+                            "download": {
+                                "error": "RequestError: error sending request",
+                                "code": "CONNECT",
+                                "http_status": null
+                            }
+                        }
+                    ]
+                }
+            ]
+        })))
+        .expect(1)
+        .mount(&bms_mock)
+        .await;
+
+    let mut config = Config::new_for_test(
+        "http://lotus.invalid".to_string(),
+        "http://cid.invalid".to_string(),
+    );
+    config.bms_url = bms_mock.uri();
+    let config = Arc::new(config);
+    let deal_sli_repo = Arc::new(DealSliRepository::new(ctx.dbs.app_pool.clone()));
+    let storage_provider_repo = Arc::new(StorageProviderRepository::new(ctx.dbs.app_pool.clone()));
+    let deal_sli_service = Arc::new(DealSliService::new(
+        deal_sli_repo.clone(),
+        storage_provider_repo,
+        config.clone(),
+    ));
+    let bms_client = Arc::new(BmsClient::new(config.bms_url.clone()));
+    let circuit_breaker = Arc::new(create_bms_circuit_breaker());
+
+    run_deal_sli_scheduler_once(
+        &config,
+        &deal_sli_service,
+        &deal_sli_repo,
+        &bms_client,
+        &circuit_breaker,
+    )
+    .await
+    .expect("scheduler tick should create a pending BMS job");
+    run_deal_sli_bms_result_poller_once(&deal_sli_repo, &bms_client, &circuit_breaker)
+        .await
+        .expect("result poller should store the failure");
+
+    let row = sqlx::query_as::<_, StoredCompletedDealSliBmsJob>(
+        r#"SELECT
+                status,
+                ping_avg_ms::float8 AS ping_avg_ms,
+                head_avg_ms::float8 AS head_avg_ms,
+                ttfb_ms::float8 AS ttfb_ms,
+                download_speed_mbps::float8 AS download_speed_mbps,
+                error_message,
+                failure_code,
+                failure_attribution,
+                completed_at
+           FROM
+                deal_sli_bms_jobs
+           WHERE
+                bms_job_id = $1
+        "#,
+    )
+    .bind(bms_job_id)
+    .fetch_one(&ctx.dbs.app_pool)
+    .await
+    .expect("failed BMS job should load");
+
+    assert_eq!(row.status, "Completed");
+    assert_eq!(row.failure_code.as_deref(), Some("CONNECT"));
+    assert_eq!(row.failure_attribution.as_deref(), Some("provider"));
+    assert_eq!(row.error_message, None);
+    assert!(row.download_speed_mbps.is_none());
+
+    let history_response = ctx.app.get("/deals/123/history/sli").await;
+    history_response.assert_status_ok();
+    let history_body: Value = history_response.json();
+    assert_json_diff::assert_json_include!(
+        actual: only_history_run(&history_body),
+        expected: json!({
+            "porep_slis": {
+                "bandwidth_mbps": null,
+                "latency_ms": null
+            },
+            "bms_outcome": {
+                "completed_jobs": 0,
+                "failed_jobs": 1,
+                "failure_attribution": "provider"
+            },
+            "bms_results": [
+                {
+                    "bms_job_id": bms_job_id.to_string(),
+                    "status": "Completed",
+                    "error_message": null,
+                    "failure_code": "CONNECT",
+                    "failure_attribution": "provider"
+                }
+            ]
+        })
+    );
 }
 
 const LARGE_FILE_SIZE: u64 = 16_000_000_000;

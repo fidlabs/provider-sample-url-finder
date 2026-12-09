@@ -1,0 +1,59 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT\n                    requested.run_id AS \"run_id!\",\n                    MIN(jobs.download_speed_mbps) FILTER (\n                        WHERE jobs.status = 'Completed'\n                    ) AS min_download_speed_mbps,\n                    MAX(jobs.ttfb_ms) FILTER (\n                        WHERE jobs.status = 'Completed'\n                    ) AS max_ttfb_ms,\n                    COUNT(jobs.id) AS \"total_jobs!\",\n                    COUNT(jobs.id) FILTER (\n                        WHERE jobs.status = 'Completed'\n                            AND jobs.failure_attribution IS NULL\n                            AND jobs.download_speed_mbps IS NOT NULL\n                    ) AS \"completed_jobs!\",\n                    COUNT(jobs.id) FILTER (\n                        WHERE jobs.completed_at IS NOT NULL\n                            AND NOT (\n                                jobs.status = 'Completed'\n                                AND jobs.failure_attribution IS NULL\n                                AND jobs.download_speed_mbps IS NOT NULL\n                            )\n                    ) AS \"failed_jobs!\",\n                    ARRAY_AGG(DISTINCT COALESCE(jobs.failure_attribution, 'unknown')) FILTER (\n                        WHERE jobs.completed_at IS NOT NULL\n                            AND NOT (\n                                jobs.status = 'Completed'\n                                AND jobs.failure_attribution IS NULL\n                                AND jobs.download_speed_mbps IS NOT NULL\n                            )\n                    ) AS failed_attributions\n               FROM\n                    UNNEST($2::uuid[]) AS requested(run_id)\n               LEFT JOIN deal_sli_bms_jobs jobs\n                    ON jobs.deal_id = $1\n                    AND jobs.run_id = requested.run_id\n               GROUP BY\n                    requested.run_id\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "run_id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "min_download_speed_mbps",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 2,
+        "name": "max_ttfb_ms",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 3,
+        "name": "total_jobs!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 4,
+        "name": "completed_jobs!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 5,
+        "name": "failed_jobs!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 6,
+        "name": "failed_attributions",
+        "type_info": "TextArray"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "d64453be1f776ee2ebad0e17873f2950d382678294aec749646a08cc388d2a76"
+}

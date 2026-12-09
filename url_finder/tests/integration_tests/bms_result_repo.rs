@@ -1,4 +1,6 @@
 use sqlx::PgPool;
+use url_finder::bms_client::BmsFailureCode;
+use url_finder::bms_failure::{BmsJobFailure, FailureCode};
 use url_finder::repository::BmsBandwidthResultRepository;
 use url_finder::types::ProviderId;
 use uuid::Uuid;
@@ -85,6 +87,7 @@ async fn test_get_pending_returns_only_pending() {
         Some(20.0),
         Some(30.0),
         Some(100.0),
+        None,
     )
     .await
     .unwrap();
@@ -95,6 +98,43 @@ async fn test_get_pending_returns_only_pending() {
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].bms_job_id, job2);
     assert_eq!(pending[0].status, "Pending");
+}
+
+#[tokio::test]
+async fn test_update_completed_stores_failure_code_and_attribution() {
+    let ctx = TestContext::new().await;
+    let repo = create_repo(&ctx.dbs.app_pool).await;
+
+    let provider = provider_id(TEST_PROVIDER_1_DB);
+    let job_id = Uuid::new_v4();
+
+    repo.insert_pending(&provider, job_id, TEST_WORKING_URL, "us_east", 3)
+        .await
+        .unwrap();
+    repo.update_completed(
+        job_id,
+        "Completed",
+        None,
+        None,
+        None,
+        None,
+        Some(BmsJobFailure::new(FailureCode::Worker(
+            BmsFailureCode::HttpStatus,
+        ))),
+    )
+    .await
+    .unwrap();
+
+    let (failure_code, failure_attribution): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT failure_code, failure_attribution FROM bms_bandwidth_results WHERE bms_job_id = $1",
+    )
+    .bind(job_id)
+    .fetch_one(&ctx.dbs.app_pool)
+    .await
+    .unwrap();
+
+    assert_eq!(failure_code.as_deref(), Some("HTTP_STATUS"));
+    assert_eq!(failure_attribution.as_deref(), Some("provider"));
 }
 
 #[tokio::test]
@@ -116,6 +156,7 @@ async fn test_update_completed_sets_all_fields() {
         Some(25.0),
         Some(50.0),
         Some(500.0),
+        None,
     )
     .await
     .unwrap();
@@ -165,6 +206,7 @@ async fn test_update_completed_not_found_fails() {
             Some(20.0),
             Some(30.0),
             Some(100.0),
+            None,
         )
         .await;
 
@@ -190,6 +232,7 @@ async fn test_get_latest_completed_excludes_pending() {
         Some(20.0),
         Some(30.0),
         Some(100.0),
+        None,
     )
     .await
     .unwrap();
@@ -252,6 +295,7 @@ async fn test_get_latest_completed_for_providers_batch() {
         Some(20.0),
         Some(30.0),
         Some(100.0),
+        None,
     )
     .await
     .unwrap();
@@ -268,6 +312,7 @@ async fn test_get_latest_completed_for_providers_batch() {
         Some(25.0),
         Some(35.0),
         Some(200.0),
+        None,
     )
     .await
     .unwrap();
@@ -313,9 +358,17 @@ async fn test_get_history_for_provider() {
         repo.insert_pending(&provider, job_id, TEST_WORKING_URL, "us_east", 3)
             .await
             .unwrap();
-        repo.update_completed(job_id, "Completed", Some(10.0 + i as f64), None, None, None)
-            .await
-            .unwrap();
+        repo.update_completed(
+            job_id,
+            "Completed",
+            Some(10.0 + i as f64),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         // Sleep between iterations to ensure unique created_at timestamps
         // so the ordering assertion is meaningfully validated
         if i < 2 {

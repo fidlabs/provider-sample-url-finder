@@ -1,5 +1,6 @@
 use crate::{
     bms_client::{BmsClient, BmsJobResponse},
+    bms_failure::{BmsJobFailure, FailureCode, job_failure},
     circuit_breaker::CircuitBreaker,
     config::Config,
     repository::{BmsBandwidthResult, BmsBandwidthResultRepository, StorageProviderRepository},
@@ -269,7 +270,15 @@ async fn handle_timeout(
     );
 
     result_repo
-        .update_completed(result.bms_job_id, "Timeout", None, None, None, None)
+        .update_completed(
+            result.bms_job_id,
+            "Timeout",
+            None,
+            None,
+            None,
+            None,
+            Some(BmsJobFailure::new(FailureCode::JobTimeout)),
+        )
         .await
 }
 
@@ -334,6 +343,7 @@ async fn process_completed_job(
             head_avg_ms,
             ttfb_ms,
             download_speed_mbps,
+            job_failure(job_response),
         )
         .await?;
 
@@ -405,6 +415,7 @@ mod tests {
         speed: Option<f64>,
     ) -> WorkerData {
         WorkerData {
+            is_success: None,
             ping: ping_avg.map(|avg| PingResult {
                 avg: Some(avg),
                 min: Some(avg * 0.9),
@@ -420,6 +431,9 @@ mod tests {
                 time_to_first_byte_ms: ttfb,
                 total_bytes: Some(100_000_000),
                 elapsed_secs: Some(10.0),
+                error: None,
+                code: None,
+                http_status: None,
             }),
         }
     }
@@ -551,6 +565,7 @@ mod tests {
     fn test_extract_results_partial_metrics() {
         // Worker with only download data, no ping/head
         let worker = WorkerData {
+            is_success: None,
             ping: None,
             head: None,
             download: Some(DownloadResult {
@@ -558,6 +573,9 @@ mod tests {
                 time_to_first_byte_ms: Some(100.0),
                 total_bytes: None,
                 elapsed_secs: None,
+                error: None,
+                code: None,
+                http_status: None,
             }),
         };
         let subjob = make_subjob("Completed", Some(vec![worker]));
