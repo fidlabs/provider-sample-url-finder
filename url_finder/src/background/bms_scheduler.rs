@@ -1,5 +1,5 @@
 use crate::{
-    bms_client::{BmsClient, BmsJobResponse},
+    bms_client::{BmsClient, BmsJobResponse, WorkerData},
     bms_failure::{BmsJobFailure, FailureCode, job_failure},
     circuit_breaker::CircuitBreaker,
     config::Config,
@@ -153,6 +153,7 @@ async fn create_bms_jobs(
                 url.clone(),
                 config.bms_default_worker_count,
                 Some(format!("f0{}", provider.provider_id)),
+                None,
             )
             .await
         {
@@ -350,9 +351,9 @@ async fn process_completed_job(
     Ok(())
 }
 
-pub(super) fn extract_results_from_job(
-    job_response: &BmsJobResponse,
-) -> (Option<f64>, Option<f64>, Option<f64>, Option<f64>) {
+type WorkerResults = (Option<f64>, Option<f64>, Option<f64>, Option<f64>);
+
+pub(super) fn extract_results_from_job(job_response: &BmsJobResponse) -> WorkerResults {
     // Find the last completed subjob with worker data (typically the 100% test)
     let worker_data = job_response
         .sub_jobs
@@ -365,6 +366,29 @@ pub(super) fn extract_results_from_job(
         .and_then(|s| s.worker_data.as_ref())
         .and_then(|wd| wd.first());
 
+    worker_results(worker_data)
+}
+
+/// Results of the one worker that downloads alone, so they show what a single client
+/// connection gets. In the later stages workers share the provider's bandwidth.
+pub(super) fn extract_single_connection_results(job_response: &BmsJobResponse) -> WorkerResults {
+    let worker_data = job_response
+        .sub_jobs
+        .as_ref()
+        .and_then(|subs| {
+            subs.iter().find(|s| {
+                s.status == "Completed"
+                    && s.sub_job_type.as_deref() == Some("CombinedDHP")
+                    && s.worker_data.as_ref().is_some_and(|wd| wd.len() == 1)
+            })
+        })
+        .and_then(|s| s.worker_data.as_ref())
+        .and_then(|wd| wd.first());
+
+    worker_results(worker_data)
+}
+
+fn worker_results(worker_data: Option<&WorkerData>) -> WorkerResults {
     match worker_data {
         Some(data) => {
             // Ping avg is in seconds from BMS, convert to ms
@@ -442,6 +466,7 @@ mod tests {
         SubJob {
             id: Uuid::new_v4(),
             status: status.to_string(),
+            sub_job_type: Some("CombinedDHP".to_string()),
             worker_data,
         }
     }
@@ -631,5 +656,75 @@ mod tests {
     fn test_is_result_timed_out_72_hours() {
         let result = make_bms_result(Utc::now() - Duration::hours(72));
         assert!(is_result_timed_out(&result));
+    }
+
+    // --- extract_single_connection_results tests ---
+
+    fn make_typed_subjob(sub_job_type: &str, worker_data: Option<Vec<WorkerData>>) -> SubJob {
+        SubJob {
+            sub_job_type: Some(sub_job_type.to_string()),
+            ..make_subjob("Completed", worker_data)
+        }
+    }
+
+    fn make_workers(count: usize, speed: f64) -> Vec<WorkerData> {
+        (0..count)
+            .map(|_| make_worker_data(Some(0.03), Some(60.0), Some(400.0), Some(speed)))
+            .collect()
+    }
+
+    #[test]
+    fn test_extract_single_connection_uses_one_worker_stage() {
+        let job = make_job_response(Some(vec![
+            make_typed_subjob("Scaling", None),
+            make_typed_subjob(
+                "CombinedDHP",
+                Some(vec![make_worker_data(
+                    Some(0.025),
+                    Some(50.0),
+                    Some(300.0),
+                    Some(90.0),
+                )]),
+            ),
+            make_typed_subjob("CombinedDHP", Some(make_workers(8, 60.0))),
+            make_typed_subjob("CombinedDHP", Some(make_workers(10, 40.0))),
+        ]));
+
+        let (ping, head, ttfb, speed) = extract_single_connection_results(&job);
+
+        assert_eq!(ping, Some(25.0));
+        assert_eq!(head, Some(50.0));
+        assert_eq!(ttfb, Some(300.0));
+        assert_eq!(speed, Some(90.0));
+    }
+
+    #[test]
+    fn test_extract_single_connection_ignores_failed_one_worker_stage() {
+        let failed_stage = SubJob {
+            status: "Failed".to_string(),
+            ..make_typed_subjob("CombinedDHP", Some(make_workers(1, 90.0)))
+        };
+        let job = make_job_response(Some(vec![
+            failed_stage,
+            make_typed_subjob("CombinedDHP", Some(make_workers(10, 40.0))),
+        ]));
+
+        assert_eq!(
+            extract_single_connection_results(&job),
+            (None, None, None, None)
+        );
+    }
+
+    #[test]
+    fn test_extract_single_connection_ignores_other_sub_job_types() {
+        let job = make_job_response(Some(vec![make_typed_subjob(
+            "Scaling",
+            Some(make_workers(1, 90.0)),
+        )]));
+
+        assert_eq!(
+            extract_single_connection_results(&job),
+            (None, None, None, None)
+        );
     }
 }

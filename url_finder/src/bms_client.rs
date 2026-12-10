@@ -22,6 +22,8 @@ pub struct CreateJobRequest {
     pub worker_count: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub entity: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_interval_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -111,6 +113,8 @@ pub struct WorkerData {
 pub struct SubJob {
     pub id: Uuid,
     pub status: String,
+    #[serde(default, rename = "type")]
+    pub sub_job_type: Option<String>,
     pub worker_data: Option<Vec<WorkerData>>,
 }
 
@@ -149,6 +153,7 @@ impl BmsClient {
         url: String,
         worker_count: i64,
         entity: Option<String>,
+        log_interval_ms: Option<i64>,
     ) -> Result<BmsJob> {
         if worker_count < 0 {
             return Err(eyre!(
@@ -161,6 +166,7 @@ impl BmsClient {
             routing_key: BMS_ROUTING_KEY.to_string(),
             worker_count,
             entity,
+            log_interval_ms,
         };
 
         debug!("Creating BMS job: {:?}", request);

@@ -10,7 +10,7 @@ use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
-use super::bms_scheduler::extract_results_from_job;
+use super::bms_scheduler::extract_single_connection_results;
 use crate::{
     bms_client::BmsClient,
     bms_failure::{BmsJobFailure, FailureCode, job_failure},
@@ -27,6 +27,8 @@ const DEAL_SLI_SCHEDULER_CATCHUP_INTERVAL: Duration = Duration::from_secs(30);
 const DEAL_SLI_BMS_RESULT_POLLER_INTERVAL: Duration = Duration::from_secs(30);
 const DEAL_SLI_SCHEDULER_BATCH_SIZE: i64 = 25;
 const DEAL_SLI_BMS_JOB_TIMEOUT_HOURS: i64 = 48;
+// BMS's finest progress log interval; fine logs let a later analysis cut the TCP ramp-up.
+const DEAL_SLI_BMS_LOG_INTERVAL_MS: i64 = 100;
 // BMS downloads a random 100 MiB range (its default size_mb). It rejects a smaller
 // file and cannot pick a range in a file of exactly that size.
 const BMS_RANGE_SIZE_BYTES: i64 = 100 * 1024 * 1024;
@@ -162,7 +164,7 @@ pub async fn run_deal_sli_bms_result_poller_once(
 
                 if BmsClient::is_job_finished(&job_response.status) {
                     let (ping_avg_ms, head_avg_ms, ttfb_ms, download_speed_mbps) =
-                        extract_results_from_job(&job_response);
+                        extract_single_connection_results(&job_response);
                     deal_sli_repo
                         .update_deal_sli_bms_job_completed(&DealSliBmsJobCompletion {
                             job_id: job.bms_job_id,
@@ -312,6 +314,7 @@ async fn process_scheduled_deal(
                 piece_result.url_tested.clone(),
                 config.bms_default_worker_count,
                 Some(entity),
+                Some(DEAL_SLI_BMS_LOG_INTERVAL_MS),
             )
             .await
         {

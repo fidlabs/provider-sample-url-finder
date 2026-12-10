@@ -143,15 +143,18 @@ use only completed jobs with a measured value. These aggregates include all
 completed jobs for the run, including jobs beyond the embedded first page:
 
 - `retrievability_bps`: stored retrievability percentage multiplied by 100.
-- `bandwidth_mbps`: minimum completed BMS download speed, rounded down.
-- `latency_ms`: maximum completed BMS TTFB, rounded up.
+- `bandwidth_mbps`: single-connection speed, the minimum completed BMS download
+  speed, rounded down.
+- `latency_ms`: single-connection wait, the maximum completed BMS TTFB, rounded
+  up.
 - `indexing_pct`: `null`, because indexing is not measured.
 
 A failed BMS job carries `failure_code` and `failure_attribution`; both are
 `null` when the job did not fail. A job fails when it does not finish as
 `Completed` with at least one successful worker download. The stored metrics
-come from the first worker of the last completed subjob, so a job that did not
-fail can still have no download speed. `failure_code` is
+come from the first BMS stage, where one worker downloads the range alone, so
+they show what a single client connection gets. A job that did not fail can
+still have no download speed. `failure_code` is
 a BMS worker code (`WORKER_LATE`, `TIMEOUT`, `CONNECT`, `HTTP_STATUS`, `BODY`,
 `EMPTY_BODY`, `REQUEST_OTHER`, `EXPIRED`, `UNKNOWN`) or a url_finder code
 (`JOB_TIMEOUT`, `JOB_CANCELED`, `JOB_FAILED`, `NO_RESULT`). For a BMS that
@@ -199,8 +202,9 @@ the manifest measurement flow does not measure them.
 The history exposes what RPA retained. Provider URL measurements are aggregates;
 individual URL/tap results are not stored for that flow. Deal piece results are
 combined double-tap results. BMS persistence keeps four selected metrics from
-the first worker of the last completed subjob with worker data, not every
-worker/subjob measurement. Some interrupted attempts and infrastructure errors
+one worker, not every worker/subjob measurement: for deal jobs the worker that
+downloads alone in the first stage, for provider jobs the first worker of the
+last completed subjob with worker data. Some interrupted attempts and infrastructure errors
 exist only in logs. The API cannot reconstruct data that was not stored.
 
 The older `/history/retrievability` endpoints retain their existing behavior:
