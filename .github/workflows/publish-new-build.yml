@@ -63,8 +63,10 @@ jobs:
     needs:
       - code-check
       - bump-version
+    # Dependabot runs get no Actions secrets, so the ECR login always fails for them
     if: |
       always() &&
+      github.actor != 'dependabot[bot]' &&
       !contains(needs.*.result, 'failure') &&
       !contains(needs.*.result, 'cancelled')
     uses: ./.github/workflows/build-docker-image.yml
