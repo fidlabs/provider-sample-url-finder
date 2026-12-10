@@ -241,10 +241,14 @@ pub struct DealPorepSliResponse {
     /// Retrievability basis points derived from latest run percentage.
     #[schema(example = 5000)]
     pub retrievability_bps: Option<u16>,
-    /// Minimum completed BMS download speed across linked piece jobs.
+    /// Download speed one client gets over a single connection, in Mbps: the lowest
+    /// `download_speed_mbps` across the completed linked piece jobs. Each BMS job
+    /// measures it in its first stage, where one BMS worker downloads the range alone.
     #[schema(example = 500)]
     pub bandwidth_mbps: Option<u32>,
-    /// Maximum completed BMS time-to-first-byte across linked piece jobs.
+    /// Time to first byte one client waits for over a single connection, in ms: the highest
+    /// `ttfb_ms` across the completed linked piece jobs, from the same stage as
+    /// `bandwidth_mbps`.
     #[schema(example = 100)]
     pub latency_ms: Option<u32>,
     /// Reserved for future indexing SLI support.
@@ -285,16 +289,16 @@ pub struct DealBmsResultResponse {
     /// BMS job status.
     #[schema(example = "Completed")]
     pub status: String,
-    /// Average ping from completed BMS worker data.
+    /// Average ping of the BMS worker that downloads alone in the job's first stage.
     #[schema(example = 25.0)]
     pub ping_avg_ms: Option<f64>,
-    /// Average HEAD latency from completed BMS worker data.
+    /// Average HEAD latency of the BMS worker that downloads alone in the job's first stage.
     #[schema(example = 50.0)]
     pub head_avg_ms: Option<f64>,
-    /// Time to first byte from completed BMS worker data.
+    /// Time to first byte of the BMS worker that downloads alone in the job's first stage.
     #[schema(example = 100.0)]
     pub ttfb_ms: Option<f64>,
-    /// Download speed from completed BMS worker data.
+    /// Download speed of the BMS worker that downloads alone in the job's first stage.
     #[schema(example = 500.0)]
     pub download_speed_mbps: Option<f64>,
     /// Timeout or BMS error details, when the job failed locally.

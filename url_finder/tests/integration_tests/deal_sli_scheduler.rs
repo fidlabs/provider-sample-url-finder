@@ -248,7 +248,8 @@ async fn test_deal_sli_bms_result_poller_stores_completed_job_metrics() {
         .and(header("content-type", "application/json"))
         .and(body_partial_json(json!({
             "url": format!("{}/piece/baga6ea4seaq", ctx.mocks.piece_server_url()),
-            "worker_count": 10
+            "worker_count": 10,
+            "log_interval_ms": 100
         })))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "id": bms_job_id,
@@ -272,8 +273,15 @@ async fn test_deal_sli_bms_result_poller_stores_completed_job_metrics() {
             },
             "sub_jobs": [
                 {
+                    "id": Uuid::new_v4(),
+                    "status": "Completed",
+                    "type": "Scaling",
+                    "worker_data": []
+                },
+                {
                     "id": subjob_id,
                     "status": "Completed",
+                    "type": "CombinedDHP",
                     "worker_data": [
                         {
                             "ping": {"avg": 0.025, "min": 0.020, "max": 0.030},
@@ -283,6 +291,33 @@ async fn test_deal_sli_bms_result_poller_stores_completed_job_metrics() {
                                 "time_to_first_byte_ms": 100.0,
                                 "total_bytes": 104857600,
                                 "elapsed_secs": 10.0
+                            }
+                        }
+                    ]
+                },
+                {
+                    "id": Uuid::new_v4(),
+                    "status": "Completed",
+                    "type": "CombinedDHP",
+                    "worker_data": [
+                        {
+                            "ping": {"avg": 0.040, "min": 0.035, "max": 0.045},
+                            "head": {"avg": 80.0, "min": 75.0, "max": 85.0},
+                            "download": {
+                                "download_speed": 120.0,
+                                "time_to_first_byte_ms": 400.0,
+                                "total_bytes": 104857600,
+                                "elapsed_secs": 40.0
+                            }
+                        },
+                        {
+                            "ping": {"avg": 0.040, "min": 0.035, "max": 0.045},
+                            "head": {"avg": 80.0, "min": 75.0, "max": 85.0},
+                            "download": {
+                                "download_speed": 130.0,
+                                "time_to_first_byte_ms": 380.0,
+                                "total_bytes": 104857600,
+                                "elapsed_secs": 38.0
                             }
                         }
                     ]

@@ -38,6 +38,7 @@ async fn test_create_job_success() {
             "http://example.com/file".to_string(),
             3,
             Some("f012345".to_string()),
+            None,
         )
         .await;
 
@@ -74,7 +75,31 @@ async fn test_create_job_with_entity() {
             "http://example.com/file".to_string(),
             3,
             Some("f012345".to_string()),
+            None,
         )
+        .await;
+
+    assert!(result.is_ok());
+}
+
+#[tokio::test]
+async fn test_create_job_with_log_interval() {
+    let (mock, client) = create_bms_mock().await;
+
+    Mock::given(method("POST"))
+        .and(path("/jobs"))
+        .and(body_partial_json(json!({ "log_interval_ms": 100 })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": Uuid::new_v4(),
+            "status": "Pending",
+            "url": "http://example.com/file",
+            "routing_key": "us_east"
+        })))
+        .mount(&mock)
+        .await;
+
+    let result = client
+        .create_job("http://example.com/file".to_string(), 3, None, Some(100))
         .await;
 
     assert!(result.is_ok());
@@ -97,7 +122,7 @@ async fn test_create_job_without_entity() {
         .await;
 
     let result = client
-        .create_job("http://example.com/file".to_string(), 3, None)
+        .create_job("http://example.com/file".to_string(), 3, None, None)
         .await;
 
     assert!(result.is_ok());
@@ -116,7 +141,7 @@ async fn test_create_job_bad_request() {
         .await;
 
     let result = client
-        .create_job("not-a-valid-url".to_string(), 3, None)
+        .create_job("not-a-valid-url".to_string(), 3, None, None)
         .await;
 
     assert!(result.is_err());
@@ -135,7 +160,7 @@ async fn test_create_job_server_error() {
         .await;
 
     let result = client
-        .create_job("http://example.com/file".to_string(), 3, None)
+        .create_job("http://example.com/file".to_string(), 3, None, None)
         .await;
 
     assert!(result.is_err());
@@ -148,7 +173,7 @@ async fn test_create_job_negative_worker_count() {
     let (_mock, client) = create_bms_mock().await;
 
     let result = client
-        .create_job("http://example.com/file".to_string(), -1, None)
+        .create_job("http://example.com/file".to_string(), -1, None, None)
         .await;
 
     assert!(result.is_err());
