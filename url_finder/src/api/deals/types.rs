@@ -187,7 +187,8 @@ pub struct DealLatestMeasurementResponse {
     pub deal_id: String,
     /// Latest measurement state for the stored target.
     pub measurement_state: MeasurementState,
-    /// Time when the latest run tested the target.
+    /// Time when the latest run tested the target. `null` when the run is
+    /// `skipped` because nothing was tested.
     pub tested_at: Option<DateTime<Utc>>,
     /// Largest size-matched piece URL found in the latest run.
     #[schema(example = "https://provider.example/piece/baga6ea4seaq")]

@@ -1,0 +1,33 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE\n                    storage_providers\n               SET\n                    endpoints_fetched_at = NOW(),\n                    endpoints_result_code = $2,\n                    next_url_discovery_at = NOW(),\n                    updated_at = NOW()\n               WHERE\n                    provider_id = $1\n                    AND cached_http_endpoints IS NOT NULL\n                    AND endpoints_source = 'cid_contact'\n                    AND endpoints_succeeded_at >= NOW() - INTERVAL '7 days'\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        {
+          "Custom": {
+            "name": "result_code",
+            "kind": {
+              "Enum": [
+                "NoPeerId",
+                "NoCidContactData",
+                "MissingAddrFromCidContact",
+                "MissingHttpAddrFromCidContact",
+                "FailedToGetWorkingUrl",
+                "NoDealsFound",
+                "TimedOut",
+                "Success",
+                "JobCreated",
+                "Error"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0d22b9ee17fd19bce06ee3cb0d2064fba465dbde7999b65c02ceb7097d1037f3"
+}

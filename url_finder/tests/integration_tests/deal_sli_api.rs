@@ -248,8 +248,8 @@ async fn test_put_deal_accepts_provider_address_and_stores_provider_id() {
     assert_json_include!(
         actual: run_body,
         expected: json!({
-            "measurement_state": "failed",
-            "result_code": "MissingHttpAddrFromCidContact"
+            "measurement_state": "skipped",
+            "result_code": "Error"
         })
     );
 }
@@ -662,7 +662,7 @@ async fn test_get_latest_uses_stable_tie_breaker_for_matching_timestamps() {
 }
 
 #[tokio::test]
-async fn test_post_run_without_cached_endpoints_persists_failed_run_and_latest_uses_it() {
+async fn test_post_run_before_endpoint_lookup_persists_skipped_run_and_latest_uses_it() {
     let ctx = TestContext::new().await;
     let request = deal_request(&ctx).await;
 
@@ -687,7 +687,7 @@ async fn test_post_run_without_cached_endpoints_persists_failed_run_and_latest_u
         actual: run_body,
         expected: json!({
             "deal_id": "123",
-            "measurement_state": "failed",
+            "measurement_state": "skipped",
             "piece_count": 2,
             "success_count": 0,
             "failed_count": 0,
@@ -695,10 +695,10 @@ async fn test_post_run_without_cached_endpoints_persists_failed_run_and_latest_u
             "deal_size_bytes": "3072",
             "content_matches_deal": true,
             "sampled_piece_count": 0,
-            "result_code": "MissingHttpAddrFromCidContact"
+            "result_code": "Error"
         })
     );
-    assert!(run_body.get("tested_at").and_then(Value::as_str).is_some());
+    assert_eq!(run_body.get("tested_at"), Some(&Value::Null));
 
     let row = sqlx::query_as::<_, StoredDealSliRun>(
         r#"SELECT
@@ -720,11 +720,8 @@ async fn test_post_run_without_cached_endpoints_persists_failed_run_and_latest_u
     .expect("stored run should exist");
 
     assert_eq!(row.state, "completed");
-    assert_eq!(row.measurement_state, "failed");
-    assert_eq!(
-        row.result_code,
-        Some(url_finder::ResultCode::MissingHttpAddrFromCidContact)
-    );
+    assert_eq!(row.measurement_state, "skipped");
+    assert_eq!(row.result_code, Some(url_finder::ResultCode::Error));
     assert_eq!(row.piece_count, 2);
     assert_eq!(row.success_count, 0);
     assert_eq!(row.failed_count, 0);
@@ -737,14 +734,180 @@ async fn test_post_run_without_cached_endpoints_persists_failed_run_and_latest_u
         actual: latest_body,
         expected: json!({
             "deal_id": "123",
-            "measurement_state": "failed",
+            "measurement_state": "skipped",
             "piece_count": 2,
             "success_count": 0,
             "failed_count": 0,
-            "result_code": "MissingHttpAddrFromCidContact"
+            "result_code": "Error"
         })
     );
     assert_deal_latest_has_no_legacy_url_metrics(&latest_body);
+}
+
+async fn set_endpoint_state(
+    ctx: &TestContext,
+    endpoints: Option<Vec<String>>,
+    source: Option<&str>,
+    result_code: &str,
+) {
+    sqlx::query(
+        r#"INSERT INTO
+                storage_providers (
+                    provider_id,
+                    cached_http_endpoints,
+                    endpoints_fetched_at,
+                    endpoints_source,
+                    endpoints_result_code
+                )
+           VALUES
+                ('1234', $1, NOW(), $2, $3::result_code)
+           ON CONFLICT (provider_id) DO UPDATE SET
+                cached_http_endpoints = EXCLUDED.cached_http_endpoints,
+                endpoints_fetched_at = EXCLUDED.endpoints_fetched_at,
+                endpoints_source = EXCLUDED.endpoints_source,
+                endpoints_result_code = EXCLUDED.endpoints_result_code"#,
+    )
+    .bind(endpoints)
+    .bind(source)
+    .bind(result_code)
+    .execute(&ctx.dbs.app_pool)
+    .await
+    .expect("Failed to set endpoint state");
+}
+
+async fn post_run(ctx: &TestContext) -> Value {
+    let run_response = ctx
+        .app
+        .post("/deals/123/runs")
+        .authorization_bearer("test-token")
+        .await;
+    assert_eq!(run_response.status_code(), StatusCode::OK);
+    run_response.json()
+}
+
+#[tokio::test]
+async fn test_post_run_when_cid_contact_has_no_provider_record_is_skipped() {
+    let ctx = TestContext::new().await;
+    let request = deal_request(&ctx).await;
+    ctx.app
+        .put("/deals/123")
+        .authorization_bearer("test-token")
+        .json(&request)
+        .await
+        .assert_status_ok();
+    set_endpoint_state(&ctx, None, None, "NoCidContactData").await;
+
+    let run_body = post_run(&ctx).await;
+
+    assert_json_include!(
+        actual: run_body,
+        expected: json!({
+            "measurement_state": "skipped",
+            "sampled_piece_count": 0,
+            "result_code": "NoCidContactData",
+            "tested_at": null
+        })
+    );
+}
+
+#[tokio::test]
+async fn test_post_run_when_provider_has_no_http_address_is_failed() {
+    let ctx = TestContext::new().await;
+    let request = deal_request(&ctx).await;
+    ctx.app
+        .put("/deals/123")
+        .authorization_bearer("test-token")
+        .json(&request)
+        .await
+        .assert_status_ok();
+    set_endpoint_state(&ctx, None, None, "MissingHttpAddrFromCidContact").await;
+
+    let run_body = post_run(&ctx).await;
+
+    assert_json_include!(
+        actual: run_body,
+        expected: json!({
+            "measurement_state": "failed",
+            "result_code": "MissingHttpAddrFromCidContact"
+        })
+    );
+    assert!(run_body.get("tested_at").and_then(Value::as_str).is_some());
+}
+
+#[tokio::test]
+async fn test_post_run_on_failing_chain_endpoints_is_skipped() {
+    let ctx = TestContext::new().await;
+    let request = deal_request(&ctx).await;
+    ctx.app
+        .put("/deals/123")
+        .authorization_bearer("test-token")
+        .json(&request)
+        .await
+        .assert_status_ok();
+    ctx.mocks
+        .setup_piece_retrieval_mock("baga6ea4seaq", false)
+        .await;
+    ctx.mocks
+        .setup_piece_retrieval_mock("baga6ea4sear", false)
+        .await;
+    set_endpoint_state(
+        &ctx,
+        Some(vec![ctx.mocks.piece_server_url()]),
+        Some("chain"),
+        "NoCidContactData",
+    )
+    .await;
+
+    let run_body = post_run(&ctx).await;
+
+    assert_json_include!(
+        actual: run_body,
+        expected: json!({
+            "measurement_state": "skipped",
+            "sampled_piece_count": 2,
+            "success_count": 0,
+            "retrievability_percent": null,
+            "result_code": "FailedToGetWorkingUrl",
+            "tested_at": null
+        })
+    );
+}
+
+#[tokio::test]
+async fn test_post_run_on_working_chain_endpoints_is_fresh() {
+    let ctx = TestContext::new().await;
+    let request = deal_request(&ctx).await;
+    ctx.app
+        .put("/deals/123")
+        .authorization_bearer("test-token")
+        .json(&request)
+        .await
+        .assert_status_ok();
+    ctx.mocks
+        .setup_piece_retrieval_mock("baga6ea4seaq", true)
+        .await;
+    ctx.mocks
+        .setup_piece_retrieval_mock("baga6ea4sear", false)
+        .await;
+    set_endpoint_state(
+        &ctx,
+        Some(vec![ctx.mocks.piece_server_url()]),
+        Some("chain"),
+        "NoCidContactData",
+    )
+    .await;
+
+    let run_body = post_run(&ctx).await;
+
+    assert_json_include!(
+        actual: run_body,
+        expected: json!({
+            "measurement_state": "fresh",
+            "retrievability_percent": 50.0,
+            "result_code": "Success"
+        })
+    );
+    assert!(run_body.get("tested_at").and_then(Value::as_str).is_some());
 }
 
 #[tokio::test]

@@ -1,0 +1,52 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT\n                    cached_http_endpoints,\n                    endpoints_source,\n                    endpoints_result_code AS \"endpoints_result_code: ResultCode\"\n               FROM\n                    storage_providers\n               WHERE\n                    provider_id = $1\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "cached_http_endpoints",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 1,
+        "name": "endpoints_source",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "endpoints_result_code: ResultCode",
+        "type_info": {
+          "Custom": {
+            "name": "result_code",
+            "kind": {
+              "Enum": [
+                "NoPeerId",
+                "NoCidContactData",
+                "MissingAddrFromCidContact",
+                "MissingHttpAddrFromCidContact",
+                "FailedToGetWorkingUrl",
+                "NoDealsFound",
+                "TimedOut",
+                "Success",
+                "JobCreated",
+                "Error"
+              ]
+            }
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "315a8e54ef11d52258037b345c34df6de1dc96c9ea25b54a597aa6a95a0ef3b6"
+}

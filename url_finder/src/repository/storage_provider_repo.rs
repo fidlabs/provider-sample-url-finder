@@ -5,7 +5,7 @@ use sqlx::PgPool;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::types::ProviderId;
+use crate::types::{ProviderId, ResultCode};
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, sqlx::FromRow)]
 pub struct StorageProvider {
@@ -27,6 +27,30 @@ pub struct StorageProvider {
     pub endpoints_fetched_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndpointSource {
+    CidContact,
+    Chain,
+}
+
+impl EndpointSource {
+    fn from_db_value(value: &str) -> Option<Self> {
+        match value {
+            "cid_contact" => Some(Self::CidContact),
+            "chain" => Some(Self::Chain),
+            _ => None,
+        }
+    }
+}
+
+/// What the endpoint scheduler last learned about a provider's HTTP endpoints.
+#[derive(Debug, Clone)]
+pub struct ProviderEndpointState {
+    pub cached_http_endpoints: Option<Vec<String>>,
+    pub source: Option<EndpointSource>,
+    pub result_code: Option<ResultCode>,
 }
 
 #[derive(Clone)]
@@ -485,6 +509,9 @@ impl StorageProviderRepository {
                     peer_id = $2,
                     cached_http_endpoints = $3,
                     endpoints_fetched_at = NOW(),
+                    endpoints_succeeded_at = NOW(),
+                    endpoints_source = 'cid_contact',
+                    endpoints_result_code = 'Success',
                     next_url_discovery_at = NOW(),
                     updated_at = NOW()
                WHERE
@@ -499,22 +526,120 @@ impl StorageProviderRepository {
         Ok(())
     }
 
-    pub async fn mark_endpoint_fetch_failed(&self, provider_id: &ProviderId) -> Result<()> {
+    /// Keeps endpoints that cid.contact returned within the last 7 days, so a
+    /// cid.contact outage does not erase them. Returns false when none qualify.
+    pub async fn keep_recent_cached_endpoints(
+        &self,
+        provider_id: &ProviderId,
+        result_code: ResultCode,
+    ) -> Result<bool> {
+        let result = sqlx::query!(
+            r#"UPDATE
+                    storage_providers
+               SET
+                    endpoints_fetched_at = NOW(),
+                    endpoints_result_code = $2,
+                    next_url_discovery_at = NOW(),
+                    updated_at = NOW()
+               WHERE
+                    provider_id = $1
+                    AND cached_http_endpoints IS NOT NULL
+                    AND endpoints_source = 'cid_contact'
+                    AND endpoints_succeeded_at >= NOW() - INTERVAL '7 days'
+            "#,
+            provider_id as &ProviderId,
+            result_code as ResultCode
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Stores endpoints derived from on-chain multiaddrs. `result_code` is the
+    /// cid.contact outcome that made the fallback necessary.
+    pub async fn update_chain_endpoints(
+        &self,
+        provider_id: &ProviderId,
+        peer_id: &str,
+        http_endpoints: &[String],
+        result_code: ResultCode,
+    ) -> Result<()> {
+        sqlx::query!(
+            r#"UPDATE
+                    storage_providers
+               SET
+                    peer_id = $2,
+                    cached_http_endpoints = $3,
+                    endpoints_fetched_at = NOW(),
+                    endpoints_source = 'chain',
+                    endpoints_result_code = $4,
+                    next_url_discovery_at = NOW(),
+                    updated_at = NOW()
+               WHERE
+                    provider_id = $1
+            "#,
+            provider_id as &ProviderId,
+            peer_id,
+            http_endpoints,
+            result_code as ResultCode
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn mark_endpoint_fetch_failed(
+        &self,
+        provider_id: &ProviderId,
+        result_code: ResultCode,
+    ) -> Result<()> {
         sqlx::query!(
             r#"UPDATE
                     storage_providers
                SET
                     endpoints_fetched_at = NOW(),
                     cached_http_endpoints = NULL,
+                    endpoints_source = NULL,
+                    endpoints_result_code = $2,
                     next_url_discovery_at = DATE_TRUNC('day', NOW()) + INTERVAL '1 day',
                     updated_at = NOW()
                WHERE
                     provider_id = $1
             "#,
-            provider_id as &ProviderId
+            provider_id as &ProviderId,
+            result_code as ResultCode
         )
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    pub async fn get_endpoint_state(
+        &self,
+        provider_id: &ProviderId,
+    ) -> Result<Option<ProviderEndpointState>> {
+        let row = sqlx::query!(
+            r#"SELECT
+                    cached_http_endpoints,
+                    endpoints_source,
+                    endpoints_result_code AS "endpoints_result_code: ResultCode"
+               FROM
+                    storage_providers
+               WHERE
+                    provider_id = $1
+            "#,
+            provider_id as &ProviderId
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(row.map(|row| ProviderEndpointState {
+            cached_http_endpoints: row.cached_http_endpoints,
+            source: row
+                .endpoints_source
+                .as_deref()
+                .and_then(EndpointSource::from_db_value),
+            result_code: row.endpoints_result_code,
+        }))
     }
 }

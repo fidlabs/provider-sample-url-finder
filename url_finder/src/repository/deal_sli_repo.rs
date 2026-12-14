@@ -853,7 +853,7 @@ impl DealSliRepository {
                         failed_count
                     )
                VALUES
-                    ($1, 'completed', $2, NOW(), NOW(), $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
+                    ($1, 'completed', $2, NOW(), CASE WHEN $2 = 'skipped' THEN NULL ELSE NOW() END, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
                RETURNING
                     id,
                     deal_id,
