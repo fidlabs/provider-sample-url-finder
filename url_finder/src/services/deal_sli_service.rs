@@ -15,8 +15,9 @@ use crate::{
     repository::{
         DealSliBmsJob, DealSliLatestRun, DealSliManifestSnapshot, DealSliPiece, DealSliRepository,
         DealSliRequirementValues, DealSliRunPieceSnapshot, DealSliRunTarget,
-        DealSliTargetWithPieces, NewCompletedDealSliRun, NewDealSliManifestSnapshot,
-        NewDealSliPiece, NewDealSliPieceResult, NewDealSliTarget, StorageProviderRepository,
+        DealSliTargetWithPieces, EndpointSource, NewCompletedDealSliRun,
+        NewDealSliManifestSnapshot, NewDealSliPiece, NewDealSliPieceResult, NewDealSliTarget,
+        StorageProviderRepository,
     },
     services::deal_manifest::{FetchedManifestSnapshot, fetch_manifest_snapshot},
     types::{ErrorCode, ProviderAddress, ProviderId, ResultCode},
@@ -161,20 +162,30 @@ impl DealSliService {
                 DealSliServiceError::InvalidRequest(format!("Invalid provider_id: {error}"))
             })?;
 
-        let cached_endpoints = self
+        let endpoint_state = self
             .storage_provider_repo
-            .get_by_provider_id(&provider_id)
-            .await?
-            .and_then(|provider| provider.cached_http_endpoints)
+            .get_endpoint_state(&provider_id)
+            .await?;
+        let endpoint_source = endpoint_state.as_ref().and_then(|state| state.source);
+        let endpoint_result_code = endpoint_state
+            .as_ref()
+            .and_then(|state| state.result_code.clone());
+        let cached_endpoints = endpoint_state
+            .and_then(|state| state.cached_http_endpoints)
             .filter(|endpoints| !endpoints.is_empty());
 
         let latest = match cached_endpoints {
             Some(endpoints) => {
-                self.run_cached_endpoint_measurement(deal_id, &run_target, endpoints)
-                    .await?
+                self.run_cached_endpoint_measurement(
+                    deal_id,
+                    &run_target,
+                    endpoints,
+                    endpoint_source,
+                )
+                .await?
             }
             None => {
-                let run = build_no_endpoint_run(deal_id, &run_target)?;
+                let run = build_no_endpoint_run(deal_id, &run_target, endpoint_result_code)?;
                 self.repo
                     .insert_completed_run_with_piece_results(&run)
                     .await
@@ -190,6 +201,7 @@ impl DealSliService {
         deal_id: &str,
         run_target: &DealSliRunTarget,
         endpoints: Vec<String>,
+        endpoint_source: Option<EndpointSource>,
     ) -> std::result::Result<DealSliLatestRun, DealSliServiceError> {
         let client = build_client(&self.config)
             .map_err(|error| DealSliServiceError::Internal(color_eyre::Report::from(error)))?;
@@ -237,7 +249,7 @@ impl DealSliService {
         let url_results = test_manifest_urls_double_tap(&client, tests).await;
         let aggregate = aggregate_manifest_results(&test_contexts, &url_results);
 
-        let run = build_manifest_measurement_run(
+        let mut run = build_manifest_measurement_run(
             deal_id,
             run_target,
             &sampled_pieces,
@@ -245,6 +257,11 @@ impl DealSliService {
             &url_results,
             &aggregate,
         )?;
+        // On-chain endpoints are guessed from libp2p addresses, so their failure
+        // is no evidence that the provider's retrieval endpoint is down.
+        if endpoint_source == Some(EndpointSource::Chain) && aggregate.retrievable_count == 0 {
+            mark_unmeasured(&mut run);
+        }
 
         self.repo
             .insert_completed_run_with_piece_results(&run)
@@ -286,9 +303,19 @@ fn build_piece_test_contexts(
         .collect()
 }
 
+/// A run that did not test the provider: Hyperion ignores runs without
+/// `tested_at`, so it is not counted for or against the provider's SLA.
+fn mark_unmeasured(run: &mut NewCompletedDealSliRun) {
+    run.measurement_state = MeasurementState::Skipped.as_str().to_string();
+    run.retrievability_percent = None;
+    run.size_matched_percent = None;
+    run.is_reliable = None;
+}
+
 fn build_no_endpoint_run(
     deal_id: &str,
     run_target: &DealSliRunTarget,
+    endpoint_result_code: Option<ResultCode>,
 ) -> std::result::Result<NewCompletedDealSliRun, DealSliServiceError> {
     let piece_count = i32::try_from(run_target.manifest_piece_count).map_err(|_| {
         DealSliServiceError::InvalidRequest("manifest piece count exceeds i32::MAX".to_string())
@@ -298,10 +325,18 @@ fn build_no_endpoint_run(
         run_target.manifest_size_bytes.as_ref(),
     );
 
+    // Only cid.contact answering without an HTTP address is the provider's
+    // fault. A missing, failed or not yet done lookup did not test the provider.
+    let measurement_state = match &endpoint_result_code {
+        Some(code) if code.is_missing_http_address() => MeasurementState::Failed,
+        _ => MeasurementState::Skipped,
+    };
+    let result_code = endpoint_result_code.unwrap_or(ResultCode::Error);
+
     Ok(NewCompletedDealSliRun {
         deal_id: deal_id.to_string(),
         target_pieces: Vec::new(),
-        measurement_state: MeasurementState::Failed.as_str().to_string(),
+        measurement_state: measurement_state.as_str().to_string(),
         provider_id: run_target.target.provider_id.clone(),
         client_id: run_target.target.client_id.clone(),
         working_url: None,
@@ -318,7 +353,7 @@ fn build_no_endpoint_run(
         avg_response_time_ms: None,
         is_consistent: None,
         is_reliable: None,
-        result_code: ResultCode::MissingHttpAddrFromCidContact,
+        result_code,
         piece_count,
         success_count: 0,
         failed_count: 0,

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE\n                    storage_providers\n               SET\n                    peer_id = $2,\n                    cached_http_endpoints = $3,\n                    endpoints_fetched_at = NOW(),\n                    endpoints_succeeded_at = NOW(),\n                    endpoints_source = 'cid_contact',\n                    endpoints_result_code = 'Success',\n                    next_url_discovery_at = NOW(),\n                    updated_at = NOW()\n               WHERE\n                    provider_id = $1\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fabe33c13f0051cd28ef2be52bbbaa3ddb661c5d0f19da3ee6fde97d07f93166"
+}

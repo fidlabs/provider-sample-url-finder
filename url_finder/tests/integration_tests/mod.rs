@@ -5,6 +5,7 @@ pub mod deal_sli_api;
 pub mod deal_sli_history;
 pub mod deal_sli_scheduler;
 pub mod deals_auth;
+pub mod endpoint_scheduler;
 pub mod extended_response;
 pub mod find_client;
 pub mod find_retri_sp;

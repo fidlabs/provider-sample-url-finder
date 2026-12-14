@@ -299,6 +299,14 @@ pub enum ResultCode {
 }
 
 impl ResultCode {
+    /// cid.contact answered, but the provider advertises no HTTP address.
+    pub fn is_missing_http_address(&self) -> bool {
+        matches!(
+            self,
+            Self::MissingAddrFromCidContact | Self::MissingHttpAddrFromCidContact
+        )
+    }
+
     // Human-readable message for each result code
     pub fn message(&self) -> Option<&'static str> {
         match self {

@@ -9,11 +9,12 @@ use uuid::Uuid;
 
 use crate::config::Config;
 use crate::lotus_rpc;
+use crate::multiaddr_parser;
 use crate::provider_endpoints::{get_provider_endpoints, valid_curio_provider};
 use crate::repository::{
     StorageProvider, StorageProviderRepository, UrlResult, UrlResultRepository,
 };
-use crate::types::{DiscoveryType, ProviderAddress, ResultCode};
+use crate::types::{DiscoveryType, ErrorCode, ProviderAddress, ProviderId, ResultCode};
 
 const SCHEDULER_INTERVAL: Duration = Duration::from_secs(300);
 const CATCHUP_INTERVAL: Duration = Duration::from_secs(5);
@@ -57,7 +58,7 @@ pub async fn run_endpoint_scheduler(
     info!("Endpoint scheduler stopped");
 }
 
-async fn refresh_endpoints(
+pub async fn refresh_endpoints(
     config: &Config,
     sp_repo: &StorageProviderRepository,
     url_repo: &UrlResultRepository,
@@ -140,6 +141,12 @@ async fn fetch_and_cache_endpoints(
                 Ok(pid) => pid,
                 Err(e) => {
                     debug!("Lotus lookup failed for {}: {:?}", provider_id, e);
+                    if sp_repo
+                        .keep_recent_cached_endpoints(provider_id, ResultCode::NoPeerId)
+                        .await?
+                    {
+                        return Ok(None);
+                    }
                     return record_failure(
                         sp_repo,
                         url_repo,
@@ -153,44 +160,80 @@ async fn fetch_and_cache_endpoints(
         }
     };
 
-    match get_provider_endpoints(config, &address, Some(peer_id.clone())).await {
-        Ok((ResultCode::Success, Some(endpoints))) => {
-            sp_repo
-                .update_cached_endpoints(provider_id, &peer_id, &endpoints)
-                .await?;
-            debug!(
-                "Cached {} endpoints for {} (peer_id: {})",
-                endpoints.len(),
-                provider_id,
-                peer_id
-            );
-            Ok(None)
-        }
-        Ok((result_code, _)) => {
-            record_failure(sp_repo, url_repo, provider_id, result_code, None).await
-        }
-        Err(error_code) => {
-            debug!("get_provider_endpoints failed for {provider_id}: {error_code}");
-            record_failure(
-                sp_repo,
-                url_repo,
-                provider_id,
-                ResultCode::Error,
-                Some(error_code),
-            )
-            .await
-        }
+    let (result_code, error_code) =
+        match get_provider_endpoints(config, &address, Some(peer_id.clone())).await {
+            Ok((ResultCode::Success, Some(endpoints))) => {
+                sp_repo
+                    .update_cached_endpoints(provider_id, &peer_id, &endpoints)
+                    .await?;
+                debug!(
+                    "Cached {} endpoints for {} (peer_id: {})",
+                    endpoints.len(),
+                    provider_id,
+                    peer_id
+                );
+                return Ok(None);
+            }
+            Ok((result_code, _)) => (result_code, None),
+            Err(error_code) => {
+                debug!("get_provider_endpoints failed for {provider_id}: {error_code}");
+                (ResultCode::Error, Some(error_code))
+            }
+        };
+
+    // The provider's own advertisement, not an outage: no fallback.
+    if result_code.is_missing_http_address() {
+        return record_failure(sp_repo, url_repo, provider_id, result_code, error_code).await;
     }
+
+    if sp_repo
+        .keep_recent_cached_endpoints(provider_id, result_code.clone())
+        .await?
+    {
+        info!("cid.contact gave {result_code} for {provider_id}, keeping last good endpoints");
+        return Ok(None);
+    }
+
+    let chain_endpoints = fetch_chain_endpoints(config, &address).await;
+    if !chain_endpoints.is_empty() {
+        info!(
+            "cid.contact gave {result_code} for {provider_id}, using {} on-chain endpoints",
+            chain_endpoints.len()
+        );
+        sp_repo
+            .update_chain_endpoints(provider_id, &peer_id, &chain_endpoints, result_code)
+            .await?;
+        return Ok(None);
+    }
+
+    record_failure(sp_repo, url_repo, provider_id, result_code, error_code).await
+}
+
+async fn fetch_chain_endpoints(config: &Config, address: &ProviderAddress) -> Vec<String> {
+    let multiaddrs = match lotus_rpc::get_miner_multiaddrs(config, address).await {
+        Ok(multiaddrs) => multiaddrs,
+        Err(e) => {
+            debug!("On-chain multiaddr lookup failed for {address}: {e:?}");
+            return Vec::new();
+        }
+    };
+
+    let mut endpoints = multiaddr_parser::parse_explicit_http(multiaddrs);
+    endpoints.sort();
+    endpoints.dedup();
+    endpoints
 }
 
 async fn record_failure(
     sp_repo: &StorageProviderRepository,
     url_repo: &UrlResultRepository,
-    provider_id: &crate::types::ProviderId,
+    provider_id: &ProviderId,
     result_code: ResultCode,
-    error_code: Option<crate::types::ErrorCode>,
+    error_code: Option<ErrorCode>,
 ) -> color_eyre::Result<Option<ResultCode>> {
-    sp_repo.mark_endpoint_fetch_failed(provider_id).await?;
+    sp_repo
+        .mark_endpoint_fetch_failed(provider_id, result_code.clone())
+        .await?;
 
     let url_result = UrlResult {
         id: Uuid::new_v4(),
