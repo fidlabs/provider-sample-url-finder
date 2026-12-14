@@ -327,10 +327,8 @@ fn build_no_endpoint_run(
 
     // Only cid.contact answering without an HTTP address is the provider's
     // fault. A missing, failed or not yet done lookup did not test the provider.
-    let measurement_state = match endpoint_result_code {
-        Some(ResultCode::MissingAddrFromCidContact | ResultCode::MissingHttpAddrFromCidContact) => {
-            MeasurementState::Failed
-        }
+    let measurement_state = match &endpoint_result_code {
+        Some(code) if code.is_missing_http_address() => MeasurementState::Failed,
         _ => MeasurementState::Skipped,
     };
     let result_code = endpoint_result_code.unwrap_or(ResultCode::Error);

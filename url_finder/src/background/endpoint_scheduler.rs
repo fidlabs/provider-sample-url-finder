@@ -181,6 +181,11 @@ async fn fetch_and_cache_endpoints(
             }
         };
 
+    // The provider's own advertisement, not an outage: no fallback.
+    if result_code.is_missing_http_address() {
+        return record_failure(sp_repo, url_repo, provider_id, result_code, error_code).await;
+    }
+
     if sp_repo
         .keep_recent_cached_endpoints(provider_id, result_code.clone())
         .await?

@@ -183,9 +183,10 @@ HTTP address. A run that did not test the provider is `skipped`, with
 That happens when the endpoint lookup failed (cid.contact or Lotus unavailable,
 or cid.contact has no record of the provider) and no endpoint is known, or when
 every piece failed on endpoints guessed from the provider's on-chain multiaddrs.
-The run's `result_code` holds the endpoint lookup result. When cid.contact
-fails, url_finder keeps the endpoints it returned in the last 7 days, and
-otherwise derives endpoints from HTTP and WebSocket on-chain multiaddrs.
+A run without endpoints has the endpoint lookup result as its `result_code`.
+When the cid.contact lookup fails, url_finder keeps the endpoints cid.contact
+returned in the last 7 days, and otherwise derives endpoints from HTTP and
+WebSocket on-chain multiaddrs.
 
 The run's `avg_response_time_ms` is the ranged-GET check duration and is separate
 from BMS TTFB. SLI requirements on a registered target are requirements, not
