@@ -13,7 +13,7 @@ mod cid_contact;
 pub mod circuit_breaker;
 pub mod config;
 mod http_client;
-mod lotus_rpc;
+pub mod lotus_rpc;
 mod multiaddr_parser;
 mod pix_filspark;
 pub mod provider_endpoints;
@@ -27,7 +27,6 @@ pub mod utils;
 pub use types::{ErrorCode, ResultCode};
 
 pub struct AppState {
-    pub deal_repo: Arc<repository::DealRepository>,
     pub deal_sli_repo: Arc<repository::DealSliRepository>,
     pub storage_provider_repo: Arc<repository::StorageProviderRepository>,
     pub url_repo: Arc<repository::UrlResultRepository>,

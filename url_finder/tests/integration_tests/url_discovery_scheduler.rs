@@ -4,7 +4,7 @@ use tokio_util::sync::CancellationToken;
 use url_finder::{
     background::schedule_url_discoveries,
     config::Config,
-    repository::{DealRepository, StorageProviderRepository, UrlResultRepository},
+    repository::{StorageProviderRepository, UrlResultRepository},
 };
 
 use crate::common::*;
@@ -56,17 +56,10 @@ async fn run_discovery(ctx: &TestContext) {
     ));
     let sp_repo = Arc::new(StorageProviderRepository::new(ctx.dbs.app_pool.clone()));
     let url_repo = Arc::new(UrlResultRepository::new(ctx.dbs.app_pool.clone()));
-    let deal_repo = Arc::new(DealRepository::new(ctx.dbs.app_pool.clone()));
 
-    schedule_url_discoveries(
-        &config,
-        &sp_repo,
-        &url_repo,
-        &deal_repo,
-        &CancellationToken::new(),
-    )
-    .await
-    .expect("discovery batch should succeed");
+    schedule_url_discoveries(&config, &sp_repo, &url_repo, &CancellationToken::new())
+        .await
+        .expect("discovery batch should succeed");
 }
 
 async fn provider_row(ctx: &TestContext) -> ProviderRow {
@@ -198,13 +191,11 @@ async fn test_unanswered_client_keeps_last_result_when_provider_works() {
         )
         .await;
     // The second client's only piece gets HTTP 404 from the chain endpoint.
-    seed_deals(
-        &ctx.dbs.app_pool,
+    ctx.mocks.seed_claims(
         TEST_PROVIDER_1_DB,
         Some(TEST_CLIENT_2_ID_DB),
         vec![TEST_PIECE_CID_2],
-    )
-    .await;
+    );
     ctx.mocks
         .setup_piece_retrieval_mock(TEST_PIECE_CID_2, false)
         .await;
@@ -265,4 +256,38 @@ async fn test_tls_failure_on_chain_endpoint_is_recorded() {
         url_finder::ResultCode::FailedToGetWorkingUrl
     );
     assert_eq!(provider_row(&ctx).await.last_working_url, None);
+}
+
+#[tokio::test]
+async fn test_claims_lookup_failure_keeps_last_results() {
+    let ctx = TestContext::new().await;
+    let fixture = ctx
+        .setup_provider_with_deals_and_mock_server(
+            TEST_PROVIDER_1_DB,
+            Some(TEST_CLIENT_ID_DB),
+            vec![TEST_PIECE_CID],
+            1.0,
+        )
+        .await;
+    seed_url_result(
+        &ctx.dbs.app_pool,
+        TEST_PROVIDER_1_DB,
+        None,
+        Some(OLD_WORKING_URL),
+        Some(100.0),
+        "Success",
+    )
+    .await;
+    set_chain_endpoints(&ctx, &fixture.endpoints).await;
+    ctx.mocks.fail_claims();
+
+    run_discovery(&ctx).await;
+
+    let results = provider_results(&ctx).await;
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].working_url.as_deref(), Some(OLD_WORKING_URL));
+
+    let provider = provider_row(&ctx).await;
+    assert_eq!(provider.url_discovery_status, None);
+    assert_eq!(provider.rescheduled, Some(true));
 }

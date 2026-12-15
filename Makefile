@@ -4,7 +4,7 @@ export
 
 .PHONY: check format lint build run stop logs prepare test
 .PHONY: run-db stop-db clean-db clear-db logs-db exec-db
-.PHONY: migration migrate-up migrate-down migrate-status init-dev init-dev-db
+.PHONY: migration migrate-up migrate-down migrate-status init-dev
 
 check:
 	@cargo fmt -- --check
@@ -55,11 +55,7 @@ migrate-status:
 # Init dev environment
 init-dev: run-db
 	@until docker compose exec -T postgres pg_isready -U postgres -d uf > /dev/null 2>&1; do sleep 1; done
-	@$(MAKE) migrate-up init-dev-db
-# Init dev db (creates DMOB table and seeds data)
-init-dev-db:
-	@chmod +x scripts/setup_dev_db.sh
-	@./scripts/setup_dev_db.sh
+	@$(MAKE) migrate-up
 
 prepare:
 	@cargo sqlx prepare --workspace

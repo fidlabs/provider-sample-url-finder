@@ -1,22 +1,129 @@
 #![allow(dead_code)]
 
-use serde_json::json;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use serde_json::{Value, json};
 use wiremock::matchers::{body_partial_json, method, path};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+/// Client of claims seeded without one.
+pub const DEFAULT_CLAIM_CLIENT: &str = "9000";
+// TermStart + TermMax far past the current mainnet epoch, so claims are active.
+const ACTIVE_TERM_START: i64 = 10_000_000;
+const TERM_MAX: i64 = 5_256_000;
+const CLAIM_PIECE_SIZE: i64 = 34_359_738_368;
+
+type ClaimsByProvider = Arc<Mutex<HashMap<String, serde_json::Map<String, Value>>>>;
+
+/// Answers `Filecoin.StateGetClaims` with the claims seeded for the provider.
+struct ClaimsResponder {
+    claims: ClaimsByProvider,
+    failing: Arc<AtomicBool>,
+}
+
+impl Respond for ClaimsResponder {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        if self.failing.load(Ordering::SeqCst) {
+            return ResponseTemplate::new(200).set_body_json(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "error": { "code": 1, "message": "lotus unavailable" }
+            }));
+        }
+        let body: Value = serde_json::from_slice(&request.body).unwrap_or_default();
+        let provider = body["params"][0].as_str().unwrap_or_default();
+        let claims = self
+            .claims
+            .lock()
+            .unwrap()
+            .get(provider)
+            .cloned()
+            .unwrap_or_default();
+
+        ResponseTemplate::new(200).set_body_json(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": claims
+        }))
+    }
+}
 
 pub struct MockExternalServices {
     pub lotus: MockServer,
     pub cid_contact: MockServer,
     pub piece_server: MockServer,
+    claims: ClaimsByProvider,
+    claims_failing: Arc<AtomicBool>,
 }
 
 impl MockExternalServices {
     pub async fn start() -> Self {
-        Self {
+        let services = Self {
             lotus: MockServer::start().await,
             cid_contact: MockServer::start().await,
             piece_server: MockServer::start().await,
+            claims: ClaimsByProvider::default(),
+            claims_failing: Arc::default(),
+        };
+        services.mount_claims_responder().await;
+        services
+    }
+
+    async fn mount_claims_responder(&self) {
+        Mock::given(method("POST"))
+            .and(path("/rpc/v1"))
+            .and(body_partial_json(json!({
+                "method": "Filecoin.StateGetClaims"
+            })))
+            .respond_with(ClaimsResponder {
+                claims: self.claims.clone(),
+                failing: self.claims_failing.clone(),
+            })
+            .mount(&self.lotus)
+            .await;
+    }
+
+    /// Seeds active claims of `provider_id` (DB form, no `f0`) for `StateGetClaims`.
+    pub fn seed_claims(&self, provider_id: &str, client_id: Option<&str>, piece_cids: Vec<&str>) {
+        let client: u64 = client_id
+            .unwrap_or(DEFAULT_CLAIM_CLIENT)
+            .parse()
+            .expect("client id should be numeric");
+        let mut all_claims = self.claims.lock().unwrap();
+        let provider_claims = all_claims.entry(format!("f0{provider_id}")).or_default();
+
+        for piece_cid in piece_cids {
+            let claim_id = (provider_claims.len() + 1).to_string();
+            provider_claims.insert(
+                claim_id,
+                json!({
+                    "Provider": provider_id.parse::<u64>().unwrap_or_default(),
+                    "Client": client,
+                    "Data": { "/": piece_cid },
+                    "Size": CLAIM_PIECE_SIZE,
+                    "TermMin": 1_497_600,
+                    "TermMax": TERM_MAX,
+                    "TermStart": ACTIVE_TERM_START,
+                    "Sector": 1
+                }),
+            );
         }
+    }
+
+    /// Makes every `StateGetClaims` call return a JSON-RPC error.
+    pub fn fail_claims(&self) {
+        self.claims_failing.store(true, Ordering::SeqCst);
+    }
+
+    /// Seeds a claim whose term has ended.
+    pub fn seed_expired_claim(&self, provider_id: &str, client_id: &str, piece_cid: &str) {
+        self.seed_claims(provider_id, Some(client_id), vec![piece_cid]);
+        let mut all_claims = self.claims.lock().unwrap();
+        let provider_claims = all_claims.get_mut(&format!("f0{provider_id}")).unwrap();
+        let claim_id = provider_claims.len().to_string();
+        provider_claims[&claim_id]["TermStart"] = json!(1_000);
     }
 
     pub fn lotus_url(&self) -> String {

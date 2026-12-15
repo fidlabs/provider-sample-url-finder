@@ -32,8 +32,6 @@ async fn main() -> Result<()> {
         .init();
 
     let pool = sqlx::PgPool::connect(&config.db_url).await?;
-    // Lazy so a DMOB outage only fails the DMOB-backed background jobs, not startup.
-    let dmob_pool = sqlx::PgPool::connect_lazy(&config.dmob_db_url)?;
 
     info!("Running database migrations...");
     sqlx::migrate!("../migrations")
@@ -45,7 +43,6 @@ async fn main() -> Result<()> {
     let shutdown_token = CancellationToken::new();
 
     let sp_repo = Arc::new(StorageProviderRepository::new(pool.clone()));
-    let deal_repo = Arc::new(DealRepository::new(dmob_pool.clone()));
     let deal_sli_repo = Arc::new(DealSliRepository::new(pool.clone()));
     let url_repo = Arc::new(UrlResultRepository::new(pool.clone()));
     let bms_result_repo = Arc::new(BmsBandwidthResultRepository::new(pool.clone()));
@@ -67,7 +64,6 @@ async fn main() -> Result<()> {
     ));
 
     let app_state = Arc::new(AppState {
-        deal_repo: deal_repo.clone(),
         deal_sli_repo: deal_sli_repo.clone(),
         storage_provider_repo: sp_repo.clone(),
         url_repo: url_repo.clone(),
@@ -75,16 +71,6 @@ async fn main() -> Result<()> {
         deal_sli_service,
         provider_service,
         config: config.clone(),
-    });
-
-    // Start the provider discovery in the background
-    let provider_discovery_handle: JoinHandle<()> = tokio::spawn({
-        let sp_repo = sp_repo.clone();
-        let deal_repo = deal_repo.clone();
-        let shutdown = shutdown_token.clone();
-        async move {
-            background::run_provider_discovery(sp_repo, deal_repo, shutdown).await;
-        }
     });
 
     // Start the endpoint scheduler in the background
@@ -102,12 +88,10 @@ async fn main() -> Result<()> {
     let url_discovery_handle: JoinHandle<()> = tokio::spawn({
         let sp_repo = sp_repo.clone();
         let url_repo = url_repo.clone();
-        let deal_repo = deal_repo.clone();
         let config = config.clone();
         let shutdown = shutdown_token.clone();
         async move {
-            background::run_url_discovery_scheduler(config, sp_repo, url_repo, deal_repo, shutdown)
-                .await;
+            background::run_url_discovery_scheduler(config, sp_repo, url_repo, shutdown).await;
         }
     });
 
@@ -193,7 +177,6 @@ async fn main() -> Result<()> {
     // Await background task completion with timeout
     info!("Waiting for background tasks to complete...");
     let background_handles = vec![
-        ("provider_discovery", provider_discovery_handle),
         ("endpoint_scheduler", endpoint_scheduler_handle),
         ("url_discovery", url_discovery_handle),
         ("bms_scheduler", bms_scheduler_handle),

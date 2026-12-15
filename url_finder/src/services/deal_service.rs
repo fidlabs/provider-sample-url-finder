@@ -1,171 +1,138 @@
-use color_eyre::Result;
-use sqlx::types::BigDecimal;
+use std::collections::{BTreeSet, HashSet};
 
-use crate::{
-    repository::DealRepository,
-    types::{ClientAddress, ClientId, ProviderAddress, ProviderId},
-};
+use rand::seq::IndexedRandom;
 
-/// Context for testing a piece URL with deal metadata
+use crate::{lotus_rpc::Claim, types::ClientId};
+
+const PIECES_PER_TEST: usize = 100;
+
+/// Context for testing a piece URL
 #[derive(Debug, Clone)]
 pub struct PieceTestContext {
     pub piece_cid: String,
-    pub deal_id: i32,
     pub piece_size: Option<i64>,
     pub url: String,
 }
 
-/// Get deals and extract piece contexts (piece_cid + deal_id + piece_size)
-pub async fn get_piece_contexts_by_provider(
-    deal_repo: &DealRepository,
-    provider_id: &ProviderId,
-    client_id: Option<&ClientId>,
-) -> Result<Vec<(String, i32, Option<i64>)>> {
-    let limit = 100;
-    let offset = 0;
+/// A piece to test and its padded size.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PieceSample {
+    pub piece_cid: String,
+    pub piece_size: Option<i64>,
+}
 
-    let deals = if let Some(client) = client_id {
-        deal_repo
-            .get_deals_by_provider_and_client(provider_id, client, limit, offset)
-            .await?
-    } else {
-        deal_repo
-            .get_deals_by_provider(provider_id, limit, offset)
-            .await?
-    };
+/// The provider's active claims, fetched once per URL discovery run and
+/// shared by the provider test and every client test.
+pub struct ProviderPieces {
+    claims: Vec<Claim>,
+}
 
-    if deals.is_empty() {
-        return Ok(vec![]);
+impl ProviderPieces {
+    pub fn new(claims: Vec<Claim>) -> Self {
+        Self { claims }
     }
 
-    let contexts: Vec<(String, i32, Option<i64>)> = deals
-        .iter()
-        .filter_map(|deal| {
-            deal.piece_cid.clone().map(|cid| {
-                let piece_size = deal.piece_size.as_ref().and_then(bigdecimal_to_i64);
-                (cid, deal.deal_id, piece_size)
+    pub fn clients(&self) -> Vec<ClientId> {
+        let client_ids: BTreeSet<u64> = self.claims.iter().map(|c| c.client_id).collect();
+
+        client_ids
+            .into_iter()
+            .filter_map(|id| ClientId::new(id.to_string()).ok())
+            .collect()
+    }
+
+    /// Up to 100 random distinct pieces, of one client when `client` is set.
+    pub fn sample(&self, client: Option<&ClientId>) -> Vec<PieceSample> {
+        let client_id = client.and_then(|c| c.as_str().parse::<u64>().ok());
+        if client.is_some() && client_id.is_none() {
+            return vec![];
+        }
+
+        // One piece is often claimed in several sectors; test it once.
+        let mut seen = HashSet::new();
+        let candidates: Vec<&Claim> = self
+            .claims
+            .iter()
+            .filter(|c| client_id.is_none_or(|id| c.client_id == id))
+            .filter(|c| seen.insert(c.piece_cid.as_str()))
+            .collect();
+
+        candidates
+            .choose_multiple(&mut rand::rng(), PIECES_PER_TEST)
+            .map(|c| PieceSample {
+                piece_cid: c.piece_cid.clone(),
+                piece_size: Some(c.piece_size),
             })
-        })
-        .collect();
-
-    Ok(contexts)
-}
-
-fn bigdecimal_to_i64(val: &BigDecimal) -> Option<i64> {
-    use std::str::FromStr;
-    i64::from_str(&val.to_string()).ok()
-}
-
-/// Backward-compatible: get deals and extract piece_ids only
-pub async fn get_piece_ids_by_provider(
-    deal_repo: &DealRepository,
-    provider_id: &ProviderId,
-    client_id: Option<&ClientId>,
-) -> Result<Vec<String>> {
-    let contexts = get_piece_contexts_by_provider(deal_repo, provider_id, client_id).await?;
-    Ok(contexts.into_iter().map(|(cid, _, _)| cid).collect())
-}
-
-pub async fn get_distinct_providers_by_client(
-    deal_repo: &DealRepository,
-    client_address: &ClientAddress,
-) -> Result<Vec<ProviderAddress>> {
-    let client_id: ClientId = client_address.clone().into();
-    let deals = deal_repo
-        .get_distinct_providers_by_client(&client_id)
-        .await?;
-
-    if deals.is_empty() {
-        return Ok(vec![]);
+            .collect()
     }
-
-    let providers: Vec<ProviderAddress> = deals
-        .iter()
-        .filter_map(|deal| deal.provider_id.clone())
-        .filter_map(|provider_id| ProviderId::new(provider_id).ok())
-        .map(|provider_id| provider_id.into())
-        .collect();
-
-    Ok(providers)
 }
 
-pub async fn get_random_piece_ids_by_provider_and_client(
-    deal_repo: &DealRepository,
-    provider_id: &ProviderId,
-    client_id: &ClientId,
-) -> Result<Vec<String>> {
-    let limit = 100;
-    let offset = 0;
-
-    let deals = deal_repo
-        .get_random_deals_by_provider_and_client(provider_id, client_id, limit, offset)
-        .await?;
-
-    if deals.is_empty() {
-        return Ok(vec![]);
-    }
-
-    let piece_ids: Vec<String> = deals
-        .iter()
-        .filter_map(|deal| deal.piece_cid.clone())
-        .collect();
-
-    Ok(piece_ids)
-}
-
-pub async fn get_random_piece_ids_by_provider(
-    deal_repo: &DealRepository,
-    provider_id: &ProviderId,
-) -> Result<Vec<String>> {
-    let limit = 100;
-    let offset = 0;
-
-    let deals = deal_repo
-        .get_random_deals_by_provider(provider_id, limit, offset)
-        .await?;
-
-    if deals.is_empty() {
-        return Ok(vec![]);
-    }
-
-    let piece_ids: Vec<String> = deals
-        .iter()
-        .filter_map(|deal| deal.piece_cid.clone())
-        .collect();
-
-    Ok(piece_ids)
-}
-
-/// Build test contexts: (piece_cid, deal_id, piece_size, url) for each endpoint × piece combination
+/// Build test contexts for each endpoint × piece combination
 pub fn build_piece_test_contexts(
     endpoints: Vec<String>,
-    piece_contexts: Vec<(String, i32, Option<i64>)>,
+    pieces: Vec<PieceSample>,
 ) -> Vec<PieceTestContext> {
     endpoints
         .iter()
         .flat_map(|endpoint| {
             let endpoint = endpoint.trim_end_matches('/');
-            piece_contexts
-                .iter()
-                .map(move |(piece_cid, deal_id, piece_size)| PieceTestContext {
-                    piece_cid: piece_cid.clone(),
-                    deal_id: *deal_id,
-                    piece_size: *piece_size,
-                    url: format!("{endpoint}/piece/{piece_cid}"),
-                })
+            pieces.iter().map(move |piece| PieceTestContext {
+                piece_cid: piece.piece_cid.clone(),
+                piece_size: piece.piece_size,
+                url: format!("{endpoint}/piece/{}", piece.piece_cid),
+            })
         })
         .collect()
 }
 
-/// Backward-compatible: construct every piece_cid and endpoint combination
-pub async fn get_piece_url(endpoints: Vec<String>, piece_ids: Vec<String>) -> Vec<String> {
-    endpoints
-        .iter()
-        .flat_map(|endpoint| {
-            let endpoint = endpoint.trim_end_matches('/');
-            piece_ids
-                .iter()
-                .map(move |piece_id| format!("{endpoint}/piece/{piece_id}"))
-        })
-        .collect()
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn claim(client_id: u64, piece_cid: &str) -> Claim {
+        Claim {
+            client_id,
+            piece_cid: piece_cid.to_string(),
+            piece_size: 34_359_738_368,
+        }
+    }
+
+    fn cids(samples: &[PieceSample]) -> BTreeSet<String> {
+        samples.iter().map(|s| s.piece_cid.clone()).collect()
+    }
+
+    #[test]
+    fn lists_each_client_once() {
+        let pieces = ProviderPieces::new(vec![claim(2, "a"), claim(1, "b"), claim(2, "c")]);
+
+        let clients: Vec<String> = pieces
+            .clients()
+            .iter()
+            .map(|c| c.as_str().to_string())
+            .collect();
+
+        assert_eq!(clients, vec!["1", "2"]);
+    }
+
+    #[test]
+    fn samples_only_the_clients_pieces() {
+        let pieces = ProviderPieces::new(vec![claim(1, "a"), claim(2, "b"), claim(1, "c")]);
+        let client = ClientId::new("1").unwrap();
+
+        let sample = pieces.sample(Some(&client));
+
+        assert_eq!(cids(&sample), BTreeSet::from(["a".into(), "c".into()]));
+    }
+
+    #[test]
+    fn samples_each_piece_once_and_at_most_100() {
+        let mut claims: Vec<Claim> = (0..150).map(|i| claim(1, &format!("cid-{i}"))).collect();
+        claims.push(claim(2, "cid-0"));
+        let pieces = ProviderPieces::new(claims);
+
+        let sample = pieces.sample(None);
+
+        assert_eq!(sample.len(), 100);
+        assert_eq!(cids(&sample).len(), 100);
+    }
 }

@@ -6,14 +6,15 @@ use std::env;
 use std::sync::Arc;
 use tracing::{debug, warn};
 use url_finder::config::Config;
-use url_finder::repository::{DealRepository, UrlResult, UrlResultRepository};
+use url_finder::lotus_rpc::get_active_claims;
+use url_finder::repository::{UrlResult, UrlResultRepository};
+use url_finder::services::deal_service::{PieceSample, ProviderPieces};
 use url_finder::services::url_discovery_service::discover_url;
-use url_finder::types::{ClientAddress, ProviderAddress, ProviderId};
+use url_finder::types::{ClientAddress, ClientId, ProviderAddress, ProviderId};
 
 use super::container::{ContainerState, get_or_create_container};
 use super::db_setup::{
-    POSTGRES_PASSWORD, POSTGRES_USER, TestDatabases, seed_deals, seed_provider,
-    setup_test_db_with_port,
+    POSTGRES_PASSWORD, POSTGRES_USER, TestDatabases, seed_provider, setup_test_db_with_port,
 };
 use super::mock_servers::MockExternalServices;
 use super::test_app::create_test_app;
@@ -59,13 +60,8 @@ impl TestContext {
         let peer_id = format!("12D3Koo{}", provider_id);
 
         seed_provider(&self.dbs.app_pool, provider_id).await;
-        seed_deals(
-            &self.dbs.app_pool,
-            provider_id,
-            client_id,
-            vec![TEST_PIECE_CID],
-        )
-        .await;
+        self.mocks
+            .seed_claims(provider_id, client_id, vec![TEST_PIECE_CID]);
 
         self.mocks
             .setup_lotus_peer_id_mock(&format!("f0{provider_id}"), &peer_id, vec![])
@@ -123,13 +119,8 @@ impl TestContext {
         let peer_id = format!("12D3Koo{}", provider_id);
 
         seed_provider(&self.dbs.app_pool, provider_id).await;
-        seed_deals(
-            &self.dbs.app_pool,
-            provider_id,
-            client_id,
-            piece_cids.clone(),
-        )
-        .await;
+        self.mocks
+            .seed_claims(provider_id, client_id, piece_cids.clone());
 
         let success_count = (piece_cids.len() as f64 * success_rate).ceil() as usize;
         for (idx, piece_cid) in piece_cids.iter().enumerate() {
@@ -191,14 +182,16 @@ impl TestContext {
         let config =
             Config::new_for_test(format!("{lotus_base}/rpc/v1"), self.mocks.cid_contact_url());
 
-        let deal_repo = DealRepository::new(self.dbs.app_pool.clone());
         let url_repo = UrlResultRepository::new(self.dbs.app_pool.clone());
+        let pieces = self
+            .sample_pieces(&fixture.provider_address, client_address.as_ref())
+            .await;
 
         let discovery_result = discover_url(
             &config,
             &fixture.provider_address,
             client_address,
-            &deal_repo,
+            pieces,
             fixture.endpoints.clone(),
             None,
         )
@@ -210,6 +203,26 @@ impl TestContext {
             .insert_batch(&[url_result])
             .await
             .expect("Failed to insert discovery result");
+    }
+}
+
+impl TestContext {
+    /// Pieces the scheduler would test, from the mocked `StateGetClaims`.
+    pub async fn sample_pieces(
+        &self,
+        provider_address: &ProviderAddress,
+        client_address: Option<&ClientAddress>,
+    ) -> Vec<PieceSample> {
+        let lotus_url = self.mocks.lotus_url();
+        let lotus_base = lotus_url.trim_end_matches('/');
+        let config =
+            Config::new_for_test(format!("{lotus_base}/rpc/v1"), self.mocks.cid_contact_url());
+        let claims = get_active_claims(&config, provider_address)
+            .await
+            .expect("mocked StateGetClaims should succeed");
+        let client_id: Option<ClientId> = client_address.cloned().map(Into::into);
+
+        ProviderPieces::new(claims).sample(client_id.as_ref())
     }
 }
 

@@ -37,7 +37,6 @@ services:
     environment:
       - LOG_LEVEL=debug
       - DATABASE_URL=postgres://postgres:pgpassword@postgres:5432/uf
-      - DMOB_DATABASE_URL=postgres://postgres:pgpassword@postgres:5432/uf
       - BMS_URL=${BMS_URL:-https://bms.allocator.tech}
     volumes:
       - .:/app                                      # bind current directory to /app
