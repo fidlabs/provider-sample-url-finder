@@ -148,10 +148,14 @@ pub async fn get_active_claims(config: &Config, address: &ProviderAddress) -> Re
         return Err(eyre!("StateGetClaims failed for {address}: {error}"));
     }
 
+    // Lotus answers `{}` for a provider without claims, so a missing result
+    // is a bad response, not an empty provider.
+    let Some(raw_claims) = response.result else {
+        return Err(eyre!("StateGetClaims returned no result for {address}"));
+    };
+
     let current_epoch = (Utc::now().timestamp() - MAINNET_GENESIS_UNIX) / EPOCH_SECONDS;
-    let claims: Vec<Claim> = response
-        .result
-        .unwrap_or_default()
+    let claims: Vec<Claim> = raw_claims
         .into_values()
         .filter(|claim| claim.term_start + claim.term_max >= current_epoch)
         .map(|claim| Claim {

@@ -272,7 +272,15 @@ async fn process_single_provider(
     sp_repo.set_url_discovery_pending(provider_id).await?;
 
     let provider_address: ProviderAddress = provider_id.clone().into();
-    let pieces = match lotus_rpc::get_active_claims(config, &provider_address).await {
+    let claims = tokio::select! {
+        claims = lotus_rpc::get_active_claims(config, &provider_address) => claims,
+        _ = shutdown.cancelled() => {
+            info!("Shutdown interrupted claims lookup for f0{provider_id}, preserving existing state");
+            sp_repo.clear_pending_and_reschedule(provider_id).await?;
+            return Ok(ProviderOutcome::Skipped);
+        }
+    };
+    let pieces = match claims {
         Ok(claims) => ProviderPieces::new(claims),
         Err(e) => {
             warn!("Provider {provider_id}: claims lookup failed, retrying tomorrow: {e:?}");
@@ -292,11 +300,23 @@ async fn process_single_provider(
 
     debug!("Provider {} has {} clients", provider_id, clients.len());
 
+    // Sample now and free the claims: a large provider has over 100k of them,
+    // and the tests below can run for many minutes.
+    let provider_pieces = pieces.sample(None);
+    let client_pieces: Vec<(ClientId, Vec<PieceSample>)> = clients
+        .into_iter()
+        .map(|client| {
+            let sample = pieces.sample(Some(&client));
+            (client, sample)
+        })
+        .collect();
+    drop(pieces);
+
     let results = test_provider_with_clients(
         config,
         provider_id,
-        &pieces,
-        clients,
+        provider_pieces,
+        client_pieces,
         cached_endpoints,
         shutdown,
     )
@@ -437,8 +457,8 @@ fn is_unmeasured_chain_result(
 async fn test_provider_with_clients(
     config: &Config,
     provider_id: &ProviderId,
-    pieces: &ProviderPieces,
-    client_ids: Vec<ClientId>,
+    provider_pieces: Vec<PieceSample>,
+    client_pieces: Vec<(ClientId, Vec<PieceSample>)>,
     cached_http_endpoints: Vec<String>,
     shutdown: &CancellationToken,
 ) -> Vec<url_discovery_service::UrlDiscoveryResult> {
@@ -452,7 +472,6 @@ async fn test_provider_with_clients(
     let provider_task = {
         let cfg = config.clone();
         let addr = provider_address.clone();
-        let provider_pieces: Vec<PieceSample> = pieces.sample(None);
         let endpoints = cached_http_endpoints.clone();
         tokio::spawn(async move {
             url_discovery_service::discover_url(
@@ -468,7 +487,7 @@ async fn test_provider_with_clients(
     };
     tasks.push(provider_task);
 
-    for client_id in client_ids {
+    for (client_id, client_pieces) in client_pieces {
         let permit = semaphore
             .clone()
             .acquire_owned()
@@ -476,7 +495,6 @@ async fn test_provider_with_clients(
             .expect("Semaphore should never be closed");
         let cfg = config.clone();
         let provider_addr = provider_address.clone();
-        let client_pieces = pieces.sample(Some(&client_id));
         let client_address: ClientAddress = client_id.into();
         let endpoints = cached_http_endpoints.clone();
         tasks.push(tokio::spawn(async move {

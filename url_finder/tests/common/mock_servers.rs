@@ -1,8 +1,9 @@
 #![allow(dead_code)]
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use wiremock::matchers::{body_partial_json, method, path};
@@ -17,20 +18,42 @@ const CLAIM_PIECE_SIZE: i64 = 34_359_738_368;
 
 type ClaimsByProvider = Arc<Mutex<HashMap<String, serde_json::Map<String, Value>>>>;
 
+/// How the mocked `StateGetClaims` answers.
+#[derive(Clone, Copy, Default)]
+pub enum ClaimsMode {
+    #[default]
+    Seeded,
+    RpcError,
+    /// HTTP 200 without `result` or `error`, as a failing gateway may answer.
+    NoResult,
+    /// Seeded claims after a delay longer than any test waits.
+    Slow,
+}
+
 /// Answers `Filecoin.StateGetClaims` with the claims seeded for the provider.
 struct ClaimsResponder {
     claims: ClaimsByProvider,
-    failing: Arc<AtomicBool>,
+    mode: Arc<Mutex<ClaimsMode>>,
+    requests: Arc<AtomicUsize>,
 }
 
 impl Respond for ClaimsResponder {
     fn respond(&self, request: &Request) -> ResponseTemplate {
-        if self.failing.load(Ordering::SeqCst) {
-            return ResponseTemplate::new(200).set_body_json(json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "error": { "code": 1, "message": "lotus unavailable" }
-            }));
+        self.requests.fetch_add(1, Ordering::SeqCst);
+        let mode = *self.mode.lock().unwrap();
+        match mode {
+            ClaimsMode::RpcError => {
+                return ResponseTemplate::new(200).set_body_json(json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "error": { "code": 1, "message": "lotus unavailable" }
+                }));
+            }
+            ClaimsMode::NoResult => {
+                return ResponseTemplate::new(200)
+                    .set_body_json(json!({ "message": "upstream unavailable" }));
+            }
+            ClaimsMode::Seeded | ClaimsMode::Slow => {}
         }
         let body: Value = serde_json::from_slice(&request.body).unwrap_or_default();
         let provider = body["params"][0].as_str().unwrap_or_default();
@@ -42,11 +65,15 @@ impl Respond for ClaimsResponder {
             .cloned()
             .unwrap_or_default();
 
-        ResponseTemplate::new(200).set_body_json(json!({
+        let response = ResponseTemplate::new(200).set_body_json(json!({
             "jsonrpc": "2.0",
             "id": 1,
             "result": claims
-        }))
+        }));
+        match mode {
+            ClaimsMode::Slow => response.set_delay(Duration::from_secs(60)),
+            _ => response,
+        }
     }
 }
 
@@ -55,7 +82,8 @@ pub struct MockExternalServices {
     pub cid_contact: MockServer,
     pub piece_server: MockServer,
     claims: ClaimsByProvider,
-    claims_failing: Arc<AtomicBool>,
+    claims_mode: Arc<Mutex<ClaimsMode>>,
+    claims_requests: Arc<AtomicUsize>,
 }
 
 impl MockExternalServices {
@@ -65,7 +93,8 @@ impl MockExternalServices {
             cid_contact: MockServer::start().await,
             piece_server: MockServer::start().await,
             claims: ClaimsByProvider::default(),
-            claims_failing: Arc::default(),
+            claims_mode: Arc::default(),
+            claims_requests: Arc::default(),
         };
         services.mount_claims_responder().await;
         services
@@ -79,7 +108,8 @@ impl MockExternalServices {
             })))
             .respond_with(ClaimsResponder {
                 claims: self.claims.clone(),
-                failing: self.claims_failing.clone(),
+                mode: self.claims_mode.clone(),
+                requests: self.claims_requests.clone(),
             })
             .mount(&self.lotus)
             .await;
@@ -112,9 +142,12 @@ impl MockExternalServices {
         }
     }
 
-    /// Makes every `StateGetClaims` call return a JSON-RPC error.
-    pub fn fail_claims(&self) {
-        self.claims_failing.store(true, Ordering::SeqCst);
+    pub fn claims_requests(&self) -> usize {
+        self.claims_requests.load(Ordering::SeqCst)
+    }
+
+    pub fn set_claims_mode(&self, mode: ClaimsMode) {
+        *self.claims_mode.lock().unwrap() = mode;
     }
 
     /// Seeds a claim whose term has ended.

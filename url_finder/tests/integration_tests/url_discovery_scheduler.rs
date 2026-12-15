@@ -7,7 +7,7 @@ use url_finder::{
     repository::{StorageProviderRepository, UrlResultRepository},
 };
 
-use crate::common::*;
+use crate::common::{mock_servers::ClaimsMode, *};
 
 // Nothing listens on port 1, so every probe gets "connection refused".
 const UNREACHABLE_ENDPOINT: &str = "http://127.0.0.1:1";
@@ -49,6 +49,10 @@ async fn set_chain_endpoints(ctx: &TestContext, endpoints: &[String]) {
 }
 
 async fn run_discovery(ctx: &TestContext) {
+    run_discovery_with(ctx, &CancellationToken::new()).await;
+}
+
+async fn run_discovery_with(ctx: &TestContext, shutdown: &CancellationToken) {
     let lotus_url = ctx.mocks.lotus_url();
     let config = Arc::new(Config::new_for_test(
         format!("{}/rpc/v1", lotus_url.trim_end_matches('/')),
@@ -57,7 +61,7 @@ async fn run_discovery(ctx: &TestContext) {
     let sp_repo = Arc::new(StorageProviderRepository::new(ctx.dbs.app_pool.clone()));
     let url_repo = Arc::new(UrlResultRepository::new(ctx.dbs.app_pool.clone()));
 
-    schedule_url_discoveries(&config, &sp_repo, &url_repo, &CancellationToken::new())
+    schedule_url_discoveries(&config, &sp_repo, &url_repo, shutdown)
         .await
         .expect("discovery batch should succeed");
 }
@@ -258,8 +262,7 @@ async fn test_tls_failure_on_chain_endpoint_is_recorded() {
     assert_eq!(provider_row(&ctx).await.last_working_url, None);
 }
 
-#[tokio::test]
-async fn test_claims_lookup_failure_keeps_last_results() {
+async fn assert_claims_failure_keeps_last_results(mode: ClaimsMode) {
     let ctx = TestContext::new().await;
     let fixture = ctx
         .setup_provider_with_deals_and_mock_server(
@@ -279,7 +282,7 @@ async fn test_claims_lookup_failure_keeps_last_results() {
     )
     .await;
     set_chain_endpoints(&ctx, &fixture.endpoints).await;
-    ctx.mocks.fail_claims();
+    ctx.mocks.set_claims_mode(mode);
 
     run_discovery(&ctx).await;
 
@@ -288,6 +291,53 @@ async fn test_claims_lookup_failure_keeps_last_results() {
     assert_eq!(results[0].working_url.as_deref(), Some(OLD_WORKING_URL));
 
     let provider = provider_row(&ctx).await;
+    assert_eq!(provider.last_working_url.as_deref(), Some(OLD_WORKING_URL));
     assert_eq!(provider.url_discovery_status, None);
     assert_eq!(provider.rescheduled, Some(true));
+}
+
+#[tokio::test]
+async fn test_claims_lookup_failure_keeps_last_results() {
+    assert_claims_failure_keeps_last_results(ClaimsMode::RpcError).await;
+}
+
+#[tokio::test]
+async fn test_claims_response_without_result_keeps_last_results() {
+    assert_claims_failure_keeps_last_results(ClaimsMode::NoResult).await;
+}
+
+#[tokio::test]
+async fn test_shutdown_during_claims_lookup_clears_pending() {
+    let ctx = TestContext::new().await;
+    let fixture = ctx
+        .setup_provider_with_deals_and_mock_server(
+            TEST_PROVIDER_1_DB,
+            Some(TEST_CLIENT_ID_DB),
+            vec![TEST_PIECE_CID],
+            1.0,
+        )
+        .await;
+    set_chain_endpoints(&ctx, &fixture.endpoints).await;
+    ctx.mocks.set_claims_mode(ClaimsMode::Slow);
+
+    let shutdown = CancellationToken::new();
+    let discovery = run_discovery_with(&ctx, &shutdown);
+    let cancel_during_lookup = async {
+        while ctx.mocks.claims_requests() == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let provider = provider_row(&ctx).await;
+        assert_eq!(provider.url_discovery_status.as_deref(), Some("pending"));
+        shutdown.cancel();
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(discovery, cancel_during_lookup)
+    })
+    .await
+    .expect("shutdown should end the claims lookup");
+
+    let provider = provider_row(&ctx).await;
+    assert_eq!(provider.url_discovery_status, None);
+    assert_eq!(provider.rescheduled, Some(false));
+    assert!(provider_results(&ctx).await.is_empty());
 }
