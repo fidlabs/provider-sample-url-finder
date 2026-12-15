@@ -6356,7 +6356,7 @@ dependencies = [
 
 [[package]]
 name = "url_finder"
-version = "1.9.2"
+version = "1.9.3"
 dependencies = [
  "alloy",
  "assert-json-diff",
