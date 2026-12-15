@@ -116,6 +116,15 @@ impl TapResult {
         }
     }
 
+    fn is_tls_failure(&self) -> bool {
+        matches!(
+            self,
+            TapResult::Failed {
+                error: UrlTestError::TlsError
+            }
+        )
+    }
+
     fn car_header(&self) -> Option<&CarHeaderParseResult> {
         match self {
             TapResult::Valid { car_header, .. } => car_header.as_ref(),
@@ -217,21 +226,53 @@ fn extract_total_length(resp: &reqwest::Response) -> Option<u64> {
 /// Classifies a reqwest error into a more specific UrlTestError type
 #[allow(dead_code)]
 fn classify_request_error(e: &reqwest::Error) -> UrlTestError {
+    // reqwest's own message is only "error sending request for url (...)";
+    // the cause (DNS, TLS, reset) is in the source chain.
+    let cause = error_source_text(e);
+
     if e.is_timeout() {
         UrlTestError::Timeout
+    } else if is_tls_failure(&cause) {
+        UrlTestError::TlsError
     } else if e.is_connect() {
-        if e.to_string().contains("dns") {
+        if cause.contains("dns") {
             UrlTestError::DnsFailure
         } else {
             UrlTestError::ConnectionRefused
         }
-    } else if e.to_string().contains("reset") {
+    } else if cause.contains("reset") {
         UrlTestError::ConnectionReset
-    } else if e.to_string().contains("tls") || e.to_string().contains("ssl") {
-        UrlTestError::TlsError
     } else {
         UrlTestError::Other(e.to_string())
     }
+}
+
+fn error_source_text(e: &reqwest::Error) -> String {
+    let mut text = String::new();
+    let mut source = std::error::Error::source(e);
+    while let Some(cause) = source {
+        text.push_str(&cause.to_string().to_lowercase());
+        text.push('\n');
+        source = cause.source();
+    }
+    text
+}
+
+/// A TLS failure says something about the provider's own host only for an
+/// https URL with a domain name: an http URL fails TLS only towards a proxy,
+/// and an IP host cannot match a certificate issued for a domain.
+fn is_https_domain(url: &str) -> bool {
+    reqwest::Url::parse(url)
+        .map(|url| url.scheme() == "https" && url.domain().is_some())
+        .unwrap_or(false)
+}
+
+/// OpenSSL (Linux) says "ssl routines ... certificate verify failed",
+/// Security.framework (macOS) says "an expired certificate was detected".
+fn is_tls_failure(cause: &str) -> bool {
+    ["certificate", "ssl", "tls"]
+        .iter()
+        .any(|keyword| cause.contains(keyword))
 }
 
 /// Performs a double-tap URL test: two range requests with a delay between them.
@@ -303,6 +344,7 @@ pub async fn test_url_double_tap(client: &Client, url: &str) -> UrlTestResult {
         content_length: best_content_length,
         response_time_ms: best_response_time,
         error,
+        host_tls_failed: (tap1.is_tls_failure() || tap2.is_tls_failure()) && is_https_domain(url),
         is_valid_car,
         root_cid,
     }
@@ -316,6 +358,8 @@ pub struct ManifestUrlTestResult {
     pub observed_size_bytes: Option<i64>,
     pub response_time_ms: Option<i64>,
     pub error: Option<String>,
+    /// See [`UrlTestResult::host_tls_failed`].
+    pub host_tls_failed: bool,
 }
 
 pub async fn test_manifest_url_double_tap(
@@ -348,6 +392,7 @@ pub async fn test_manifest_url_double_tap(
         observed_size_bytes,
         response_time_ms,
         error: tap2.error().or_else(|| tap1.error()),
+        host_tls_failed: (tap1.is_tls_failure() || tap2.is_tls_failure()) && is_https_domain(url),
     }
 }
 
@@ -429,6 +474,15 @@ impl ManifestTap {
             Self::Failed { error } => Some(error.to_string()),
             Self::Responded { .. } => None,
         }
+    }
+
+    fn is_tls_failure(&self) -> bool {
+        matches!(
+            self,
+            Self::Failed {
+                error: UrlTestError::TlsError
+            }
+        )
     }
 }
 
@@ -720,6 +774,37 @@ mod tests {
     use super::*;
     use std::time::Instant;
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+    #[test]
+    fn detects_tls_failures_in_error_sources() {
+        // Source chains of reqwest errors for retrieval.simpleipfs.com, whose
+        // certificate expired on 2026-12-09, and for TLS to a plain HTTP port.
+        let expired_openssl = "client error (connect)\nerror:0a000086:ssl routines:tls_post_process_server_certificate:certificate verify failed:../ssl/statem/statem_clnt.c:2124: (certificate has expired)\n";
+        let expired_macos = "client error (connect)\nan expired certificate was detected.\n";
+        let wrong_version_openssl = "client error (connect)\nerror:0a00010b:ssl routines:tls_validate_record_header:wrong version number:../ssl/record/methods/tlsany_meth.c:77:\n";
+
+        assert!(is_tls_failure(expired_openssl));
+        assert!(is_tls_failure(expired_macos));
+        assert!(is_tls_failure(wrong_version_openssl));
+    }
+
+    #[test]
+    fn tls_failure_blames_only_https_domain_hosts() {
+        assert!(is_https_domain(
+            "https://retrieval.simpleipfs.com:443/piece/x"
+        ));
+        assert!(!is_https_domain("https://1.2.3.4:443/piece/x"));
+        assert!(!is_https_domain("http://sp.example.io/piece/x"));
+    }
+
+    #[test]
+    fn connection_failures_are_not_tls_failures() {
+        let refused = "client error (connect)\ntcp connect error: connection refused (os error 61)\nconnection refused (os error 61)\n";
+        let dns = "client error (connect)\ndns error: failed to lookup address information: nodename nor servname provided, or not known\n";
+
+        assert!(!is_tls_failure(refused));
+        assert!(!is_tls_failure(dns));
+    }
 
     #[tokio::test]
     async fn test_drain_small_response_body() {

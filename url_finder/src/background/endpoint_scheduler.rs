@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
+use multiaddr::Multiaddr;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info};
@@ -130,33 +131,14 @@ async fn fetch_and_cache_endpoints(
     let provider_id = &provider.provider_id;
     let address: ProviderAddress = provider_id.clone().into();
 
-    let peer_id = match valid_curio_provider(config, &address).await {
-        Ok(Some(pid)) => pid,
-        _ => {
-            debug!(
-                "Curio lookup failed for {}, falling back to Lotus",
-                provider_id
-            );
-            match lotus_rpc::get_peer_id(config, &address).await {
-                Ok(pid) => pid,
-                Err(e) => {
-                    debug!("Lotus lookup failed for {}: {:?}", provider_id, e);
-                    if sp_repo
-                        .keep_recent_cached_endpoints(provider_id, ResultCode::NoPeerId)
-                        .await?
-                    {
-                        return Ok(None);
-                    }
-                    return record_failure(
-                        sp_repo,
-                        url_repo,
-                        provider_id,
-                        ResultCode::NoPeerId,
-                        None,
-                    )
-                    .await;
-                }
-            }
+    let (peer_id, lotus_multiaddrs) = match resolve_peer_id(config, &address).await {
+        PeerLookup::Found {
+            peer_id,
+            multiaddrs,
+        } => (peer_id, multiaddrs),
+        lookup => {
+            let lotus_failed = matches!(lookup, PeerLookup::LotusFailed);
+            return keep_or_record_no_peer_id(sp_repo, url_repo, provider_id, lotus_failed).await;
         }
     };
 
@@ -194,7 +176,23 @@ async fn fetch_and_cache_endpoints(
         return Ok(None);
     }
 
-    let chain_endpoints = fetch_chain_endpoints(config, &address).await;
+    let chain_endpoints = match fetch_chain_endpoints(config, &address, lotus_multiaddrs).await {
+        Ok(endpoints) => endpoints,
+        Err(e) => {
+            debug!("On-chain multiaddr lookup failed for {provider_id}: {e:?}");
+            if sp_repo
+                .keep_chain_endpoints(provider_id, result_code.clone())
+                .await?
+            {
+                info!(
+                    "cid.contact gave {result_code} for {provider_id}, Lotus failed, keeping on-chain endpoints"
+                );
+                return Ok(None);
+            }
+            return record_failure(sp_repo, url_repo, provider_id, result_code, error_code).await;
+        }
+    };
+
     if !chain_endpoints.is_empty() {
         info!(
             "cid.contact gave {result_code} for {provider_id}, using {} on-chain endpoints",
@@ -209,19 +207,89 @@ async fn fetch_and_cache_endpoints(
     record_failure(sp_repo, url_repo, provider_id, result_code, error_code).await
 }
 
-async fn fetch_chain_endpoints(config: &Config, address: &ProviderAddress) -> Vec<String> {
-    let multiaddrs = match lotus_rpc::get_miner_multiaddrs(config, address).await {
-        Ok(multiaddrs) => multiaddrs,
+enum PeerLookup {
+    /// `multiaddrs` are the on-chain ones when Lotus answered, for the fallback.
+    Found {
+        peer_id: String,
+        multiaddrs: Option<Vec<Multiaddr>>,
+    },
+    NoPeerId,
+    LotusFailed,
+}
+
+/// Peer ID from the Curio contract, else from Lotus.
+async fn resolve_peer_id(config: &Config, address: &ProviderAddress) -> PeerLookup {
+    if let Ok(Some(peer_id)) = valid_curio_provider(config, address).await {
+        return PeerLookup::Found {
+            peer_id,
+            multiaddrs: None,
+        };
+    }
+
+    debug!("Curio lookup failed for {address}, falling back to Lotus");
+    let miner_info = match lotus_rpc::get_miner_peer_info(config, address).await {
+        Ok(miner_info) => miner_info,
         Err(e) => {
-            debug!("On-chain multiaddr lookup failed for {address}: {e:?}");
-            return Vec::new();
+            debug!("Lotus lookup failed for {address}: {e:?}");
+            return PeerLookup::LotusFailed;
+        }
+    };
+
+    let Some(peer_id) = miner_info.peer_id else {
+        debug!("Lotus has no peer ID for {address}");
+        return PeerLookup::NoPeerId;
+    };
+
+    PeerLookup::Found {
+        peer_id,
+        multiaddrs: Some(miner_info.multiaddrs),
+    }
+}
+
+/// Without a peer ID, keep endpoints that are still trusted: recent
+/// cid.contact ones, or on-chain ones when only Lotus was unavailable.
+async fn keep_or_record_no_peer_id(
+    sp_repo: &StorageProviderRepository,
+    url_repo: &UrlResultRepository,
+    provider_id: &ProviderId,
+    lotus_failed: bool,
+) -> color_eyre::Result<Option<ResultCode>> {
+    if sp_repo
+        .keep_recent_cached_endpoints(provider_id, ResultCode::NoPeerId)
+        .await?
+    {
+        return Ok(None);
+    }
+
+    if lotus_failed
+        && sp_repo
+            .keep_chain_endpoints(provider_id, ResultCode::NoPeerId)
+            .await?
+    {
+        return Ok(None);
+    }
+
+    record_failure(sp_repo, url_repo, provider_id, ResultCode::NoPeerId, None).await
+}
+
+async fn fetch_chain_endpoints(
+    config: &Config,
+    address: &ProviderAddress,
+    known_multiaddrs: Option<Vec<Multiaddr>>,
+) -> color_eyre::Result<Vec<String>> {
+    let multiaddrs = match known_multiaddrs {
+        Some(multiaddrs) => multiaddrs,
+        None => {
+            lotus_rpc::get_miner_peer_info(config, address)
+                .await?
+                .multiaddrs
         }
     };
 
     let mut endpoints = multiaddr_parser::parse_explicit_http(multiaddrs);
     endpoints.sort();
     endpoints.dedup();
-    endpoints
+    Ok(endpoints)
 }
 
 async fn record_failure(

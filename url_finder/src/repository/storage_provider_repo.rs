@@ -150,7 +150,6 @@ impl StorageProviderRepository {
                     storage_providers
                WHERE
                     cached_http_endpoints IS NOT NULL
-                    AND endpoints_source IS DISTINCT FROM 'chain'
                     AND (
                         (
                             next_url_discovery_at <= NOW()
@@ -556,10 +555,8 @@ impl StorageProviderRepository {
         Ok(result.rows_affected() == 1)
     }
 
-    /// Stores endpoints derived from on-chain multiaddrs for deal SLI runs.
-    /// `result_code` is the cid.contact outcome that made the fallback
-    /// necessary. URL discovery skips these guessed endpoints, so its
-    /// schedule stays as after a failed lookup.
+    /// Stores endpoints derived from on-chain multiaddrs. `result_code` is the
+    /// cid.contact outcome that made the fallback necessary.
     pub async fn update_chain_endpoints(
         &self,
         provider_id: &ProviderId,
@@ -576,7 +573,7 @@ impl StorageProviderRepository {
                     endpoints_fetched_at = NOW(),
                     endpoints_source = 'chain',
                     endpoints_result_code = $4,
-                    next_url_discovery_at = DATE_TRUNC('day', NOW()) + INTERVAL '1 day',
+                    next_url_discovery_at = NOW(),
                     updated_at = NOW()
                WHERE
                     provider_id = $1
@@ -589,6 +586,34 @@ impl StorageProviderRepository {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// Keeps on-chain endpoints when Lotus cannot be asked for fresh ones.
+    /// Returns false when the provider has none.
+    pub async fn keep_chain_endpoints(
+        &self,
+        provider_id: &ProviderId,
+        result_code: ResultCode,
+    ) -> Result<bool> {
+        let result = sqlx::query!(
+            r#"UPDATE
+                    storage_providers
+               SET
+                    endpoints_fetched_at = NOW(),
+                    endpoints_result_code = $2,
+                    next_url_discovery_at = NOW(),
+                    updated_at = NOW()
+               WHERE
+                    provider_id = $1
+                    AND cached_http_endpoints IS NOT NULL
+                    AND endpoints_source = 'chain'
+            "#,
+            provider_id as &ProviderId,
+            result_code as ResultCode
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
     }
 
     pub async fn mark_endpoint_fetch_failed(

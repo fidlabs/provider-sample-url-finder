@@ -183,10 +183,15 @@ HTTP address. A run that did not test the provider is `skipped`, with
 That happens when the endpoint lookup failed (cid.contact or Lotus unavailable,
 or cid.contact has no record of the provider) and no endpoint is known, or when
 every piece failed on endpoints guessed from the provider's on-chain multiaddrs.
+A TLS failure on such an endpoint with a domain name, such as an expired
+certificate, is the provider's fault, so that run is measured.
 A run without endpoints has the endpoint lookup result as its `result_code`.
 When the cid.contact lookup fails, url_finder keeps the endpoints cid.contact
 returned in the last 7 days, and otherwise derives endpoints from HTTP and
-WebSocket on-chain multiaddrs.
+WebSocket on-chain multiaddrs. It keeps on-chain endpoints while Lotus is
+unavailable. Provider and client retrievability use on-chain endpoints too;
+a provider or client result where no probe got a 2xx response or such a TLS
+failure does not replace the last stored result.
 
 The run's `avg_response_time_ms` is the ranged-GET check duration and is separate
 from BMS TTFB. SLI requirements on a registered target are requirements, not

@@ -514,6 +514,9 @@ pub struct UrlTestResult {
     pub content_length: Option<u64>,
     pub response_time_ms: u64,
     pub error: Option<UrlTestError>,
+    /// A tap failed TLS on an https URL with a domain host: the provider's
+    /// own server presents a broken certificate.
+    pub host_tls_failed: bool,
     // CAR header info
     pub is_valid_car: bool,
     pub root_cid: Option<String>,

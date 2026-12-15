@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE\n                    storage_providers\n               SET\n                    peer_id = $2,\n                    cached_http_endpoints = $3,\n                    endpoints_fetched_at = NOW(),\n                    endpoints_source = 'chain',\n                    endpoints_result_code = $4,\n                    next_url_discovery_at = DATE_TRUNC('day', NOW()) + INTERVAL '1 day',\n                    updated_at = NOW()\n               WHERE\n                    provider_id = $1\n            ",
+  "query": "UPDATE\n                    storage_providers\n               SET\n                    peer_id = $2,\n                    cached_http_endpoints = $3,\n                    endpoints_fetched_at = NOW(),\n                    endpoints_source = 'chain',\n                    endpoints_result_code = $4,\n                    next_url_discovery_at = NOW(),\n                    updated_at = NOW()\n               WHERE\n                    provider_id = $1\n            ",
   "describe": {
     "columns": [],
     "parameters": {
@@ -31,5 +31,5 @@
     },
     "nullable": []
   },
-  "hash": "c52730b6a06f2c9d640448bbb38c861db559f4b06d05dfa9bb85b258dd31edf2"
+  "hash": "2ac873933171a87f15017ce002b6e68d91d158f7f014a3992ea6c55adccb0b00"
 }
