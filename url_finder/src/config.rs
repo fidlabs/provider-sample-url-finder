@@ -74,7 +74,6 @@ fn read_auth_token() -> String {
 #[derive(Debug, Clone)]
 pub struct Config {
     pub db_url: String,
-    pub dmob_db_url: String,
     pub log_level: String,
     pub glif_url: String,
     pub cid_contact_url: String,
@@ -107,7 +106,6 @@ impl Config {
 
         Ok(Self {
             db_url,
-            dmob_db_url: env::var("DMOB_DATABASE_URL").expect("DMOB_DATABASE_URL must be set"),
             log_level: env::var("LOG_LEVEL").unwrap_or("info".to_string()),
             glif_url: env::var("GLIF_URL").unwrap_or("https://api.node.glif.io/rpc/v1".to_string()),
             cid_contact_url: env::var("CID_CONTACT_URL")
@@ -141,7 +139,6 @@ impl Config {
     pub fn new_for_test(glif_url: String, cid_contact_url: String) -> Self {
         Self {
             db_url: "dummy".to_string(),
-            dmob_db_url: "dummy".to_string(),
             log_level: "info".to_string(),
             glif_url,
             cid_contact_url,

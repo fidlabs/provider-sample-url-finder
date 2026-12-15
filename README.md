@@ -19,7 +19,7 @@ Create a local environment file from the example:
 cp .env.example .env
 ```
 
-Start Postgres, run migrations, and seed local development data:
+Start Postgres and run migrations:
 
 ```bash
 make init-dev
@@ -31,8 +31,6 @@ Run the service in Docker:
 make run
 ```
 
-For SSH-tunneled DMOB testing, start only Postgres with `make run-db` and run
-the Rust binary on the host so `DMOB_DATABASE_URL` can point at the tunnel.
 Configuration fields and local defaults are documented in `.env.example`.
 
 The application listens on port `3010`:
@@ -46,9 +44,17 @@ The application listens on port `3010`:
 RPA keeps two related measurement flows.
 
 The provider flow discovers HTTP endpoints for storage providers and measures
-retrievability for pieces selected from the deal database. It gets provider peer
-IDs from Lotus RPC, fetches advertised endpoints from `cid.contact` and filspark,
-tests piece URLs, and stores provider-level retrievability, URL, and BMS metrics.
+retrievability for pieces selected from the provider's verified-data claims. It
+gets provider peer IDs from Lotus RPC, fetches advertised endpoints from
+`cid.contact` and filspark, tests piece URLs, and stores provider-level
+retrievability, URL, and BMS metrics.
+
+Once a day per provider, it reads the claims with Lotus `StateGetClaims`. It
+drops claims whose term has ended. It tests up to 100 random pieces for the
+provider and up to 100 for each client. If Lotus fails, the provider keeps its
+last results and retries the next day. The flow covers providers already in the
+database and providers that a Deal SLI target registers; nothing else adds new
+providers.
 
 The Deal SLI flow is deal-first. A caller registers a PoRep deal target through
 the Deal SLI API. The target includes the provider, optional client, deal size,

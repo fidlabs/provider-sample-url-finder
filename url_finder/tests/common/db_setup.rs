@@ -47,12 +47,6 @@ pub async fn setup_test_db_with_port(port: u16) -> TestDatabases {
         .await
         .expect("Failed to run migrations");
 
-    let test_schema = include_str!("test_schema.sql");
-    sqlx::query(test_schema)
-        .execute(&app_pool)
-        .await
-        .expect("Failed to apply test schema");
-
     TestDatabases {
         app_pool,
         app_db_name,
@@ -101,33 +95,6 @@ pub async fn seed_provider_with_cached_endpoints(
     .execute(app_pool)
     .await
     .expect("Failed to insert provider with cached endpoints");
-}
-
-pub async fn seed_deals(
-    app_pool: &PgPool,
-    provider_id: &str,
-    client_id: Option<&str>,
-    piece_cids: Vec<&str>,
-) {
-    for piece_cid in piece_cids {
-        sqlx::query(
-            r#"INSERT INTO
-                    unified_verified_deal (
-                        "providerId",
-                        "clientId",
-                        "pieceCid"
-                    )
-               VALUES
-                    ($1, $2, $3)
-            "#,
-        )
-        .bind(provider_id)
-        .bind(client_id)
-        .bind(piece_cid)
-        .execute(app_pool)
-        .await
-        .expect("Failed to insert deal");
-    }
 }
 
 pub async fn seed_url_result(

@@ -3,8 +3,10 @@ use chrono::{DateTime, Utc};
 use crate::{
     config::{Config, MIN_VALID_CONTENT_LENGTH},
     http_client::build_client,
-    repository::DealRepository,
-    services::{consistency_analyzer::analyze_results, deal_service},
+    services::{
+        consistency_analyzer::analyze_results,
+        deal_service::{self, PieceSample},
+    },
     types::{
         ClientAddress, ClientId, DiscoveryType, ErrorCode, ProviderAddress, ProviderId, ResultCode,
     },
@@ -83,7 +85,7 @@ pub async fn discover_url(
     config: &Config,
     provider_address: &ProviderAddress,
     client_address: Option<ClientAddress>,
-    deal_repo: &DealRepository,
+    pieces: Vec<PieceSample>,
     endpoints: Vec<String>,
     tested_at: Option<DateTime<Utc>>,
 ) -> UrlDiscoveryResult {
@@ -108,33 +110,12 @@ pub async fn discover_url(
         return result;
     }
 
-    // Get piece contexts (piece_cid + deal_id)
-    let piece_contexts = match deal_service::get_piece_contexts_by_provider(
-        deal_repo,
-        &provider_id,
-        client_id.as_ref(),
-    )
-    .await
-    {
-        Ok(ctx) => ctx,
-        Err(e) => {
-            error!(
-                "Failed to get piece contexts for {} {:?}: {:?}",
-                provider_id, client_id, e
-            );
-            result.result_code = ResultCode::Error;
-            result.error_code = Some(ErrorCode::FailedToGetDeals);
-            return result;
-        }
-    };
-
-    if piece_contexts.is_empty() {
+    if pieces.is_empty() {
         result.result_code = ResultCode::NoDealsFound;
         return result;
     }
 
-    // Build test contexts with deal_id preserved
-    let test_contexts = deal_service::build_piece_test_contexts(endpoints.clone(), piece_contexts);
+    let test_contexts = deal_service::build_piece_test_contexts(endpoints.clone(), pieces);
     debug!(
         "Built {} test contexts from endpoints: {:?}",
         test_contexts.len(),

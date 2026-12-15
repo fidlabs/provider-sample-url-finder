@@ -83,7 +83,7 @@ impl DealSliService {
         let snapshot = map_manifest_snapshot(deal_id, &fetched_manifest);
         let pieces = map_manifest_pieces(fetched_manifest);
 
-        // PoRep providers may have no verified deals, so DMOB discovery never adds them.
+        // No discovery job adds new providers, so the deal registers its provider.
         // Registered before the target so a failed insert cannot leave a target without endpoints.
         self.storage_provider_repo
             .insert_batch_if_not_exists(&[provider_id])

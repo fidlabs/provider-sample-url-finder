@@ -11,7 +11,7 @@ use url_finder::{
     AppState,
     config::Config,
     repository::{
-        BmsBandwidthResultRepository, DealRepository, DealSliRepository, StorageProviderRepository,
+        BmsBandwidthResultRepository, DealSliRepository, StorageProviderRepository,
         UrlResultRepository,
     },
     services::{deal_sli_service::DealSliService, provider_service::ProviderService},
@@ -49,7 +49,6 @@ pub async fn create_test_app(dbs: &TestDatabases, mocks: &MockExternalServices) 
     ));
 
     let app_state = Arc::new(AppState {
-        deal_repo: Arc::new(DealRepository::new(dbs.app_pool.clone())),
         deal_sli_repo,
         storage_provider_repo,
         url_repo,

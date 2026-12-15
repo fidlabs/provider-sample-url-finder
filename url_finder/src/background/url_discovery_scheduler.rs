@@ -1,10 +1,13 @@
 use crate::{
     config::Config,
+    lotus_rpc,
     repository::{
-        DealRepository, EndpointSource, StorageProvider, StorageProviderRepository, UrlResult,
-        UrlResultRepository,
+        EndpointSource, StorageProvider, StorageProviderRepository, UrlResult, UrlResultRepository,
     },
-    services::url_discovery_service,
+    services::{
+        deal_service::{PieceSample, ProviderPieces},
+        url_discovery_service,
+    },
     types::{ClientAddress, ClientId, ProviderAddress, ProviderId, ResultCode},
 };
 use chrono::Utc;
@@ -109,16 +112,12 @@ pub async fn run_url_discovery_scheduler(
     config: Arc<Config>,
     sp_repo: Arc<StorageProviderRepository>,
     url_repo: Arc<UrlResultRepository>,
-    deal_repo: Arc<DealRepository>,
     shutdown: CancellationToken,
 ) {
     info!("Starting URL discovery scheduler loop");
 
     loop {
-        let interval = match schedule_url_discoveries(
-            &config, &sp_repo, &url_repo, &deal_repo, &shutdown,
-        )
-        .await
+        let interval = match schedule_url_discoveries(&config, &sp_repo, &url_repo, &shutdown).await
         {
             Ok(stats) if stats.is_empty() => {
                 info!("URL discovery: idle, sleeping 5m");
@@ -161,7 +160,6 @@ pub async fn schedule_url_discoveries(
     config: &Arc<Config>,
     sp_repo: &Arc<StorageProviderRepository>,
     url_repo: &Arc<UrlResultRepository>,
-    deal_repo: &Arc<DealRepository>,
     shutdown: &CancellationToken,
 ) -> Result<DiscoveryBatchStats> {
     let providers = sp_repo.get_due_for_url_discovery(BATCH_SIZE).await?;
@@ -199,15 +197,12 @@ pub async fn schedule_url_discoveries(
         let config = config.clone();
         let sp_repo = sp_repo.clone();
         let url_repo = url_repo.clone();
-        let deal_repo = deal_repo.clone();
         let shutdown = shutdown.clone();
         let stats = stats.clone();
 
         tasks.push(tokio::spawn(async move {
-            let outcome = process_single_provider(
-                &config, &sp_repo, &url_repo, &deal_repo, &provider, &shutdown,
-            )
-            .await;
+            let outcome =
+                process_single_provider(&config, &sp_repo, &url_repo, &provider, &shutdown).await;
 
             if let Ok(ref o) = outcome {
                 let mut s = stats.lock().await;
@@ -246,7 +241,6 @@ async fn process_single_provider(
     config: &Config,
     sp_repo: &StorageProviderRepository,
     url_repo: &UrlResultRepository,
-    deal_repo: &DealRepository,
     provider: &StorageProvider,
     shutdown: &CancellationToken,
 ) -> Result<ProviderOutcome> {
@@ -277,7 +271,27 @@ async fn process_single_provider(
 
     sp_repo.set_url_discovery_pending(provider_id).await?;
 
-    let clients = deal_repo.get_clients_for_provider(provider_id).await?;
+    let provider_address: ProviderAddress = provider_id.clone().into();
+    let claims = tokio::select! {
+        claims = lotus_rpc::get_active_claims(config, &provider_address) => claims,
+        _ = shutdown.cancelled() => {
+            info!("Shutdown interrupted claims lookup for f0{provider_id}, preserving existing state");
+            sp_repo.clear_pending_and_reschedule(provider_id).await?;
+            return Ok(ProviderOutcome::Skipped);
+        }
+    };
+    let pieces = match claims {
+        Ok(claims) => ProviderPieces::new(claims),
+        Err(e) => {
+            warn!("Provider {provider_id}: claims lookup failed, retrying tomorrow: {e:?}");
+            sp_repo.reset_url_discovery_pending(provider_id).await?;
+            sp_repo
+                .reschedule_url_discovery_delayed(provider_id)
+                .await?;
+            return Ok(ProviderOutcome::Skipped);
+        }
+    };
+    let clients = pieces.clients();
 
     let client_ids_for_log: Vec<String> = clients
         .iter()
@@ -286,11 +300,23 @@ async fn process_single_provider(
 
     debug!("Provider {} has {} clients", provider_id, clients.len());
 
+    // Sample now and free the claims: a large provider has over 100k of them,
+    // and the tests below can run for many minutes.
+    let provider_pieces = pieces.sample(None);
+    let client_pieces: Vec<(ClientId, Vec<PieceSample>)> = clients
+        .into_iter()
+        .map(|client| {
+            let sample = pieces.sample(Some(&client));
+            (client, sample)
+        })
+        .collect();
+    drop(pieces);
+
     let results = test_provider_with_clients(
         config,
         provider_id,
-        clients,
-        deal_repo,
+        provider_pieces,
+        client_pieces,
         cached_endpoints,
         shutdown,
     )
@@ -431,8 +457,8 @@ fn is_unmeasured_chain_result(
 async fn test_provider_with_clients(
     config: &Config,
     provider_id: &ProviderId,
-    client_ids: Vec<ClientId>,
-    deal_repo: &DealRepository,
+    provider_pieces: Vec<PieceSample>,
+    client_pieces: Vec<(ClientId, Vec<PieceSample>)>,
     cached_http_endpoints: Vec<String>,
     shutdown: &CancellationToken,
 ) -> Vec<url_discovery_service::UrlDiscoveryResult> {
@@ -446,14 +472,13 @@ async fn test_provider_with_clients(
     let provider_task = {
         let cfg = config.clone();
         let addr = provider_address.clone();
-        let repo = deal_repo.clone();
         let endpoints = cached_http_endpoints.clone();
         tokio::spawn(async move {
             url_discovery_service::discover_url(
                 &cfg,
                 &addr,
                 None,
-                &repo,
+                provider_pieces,
                 endpoints,
                 Some(provider_tested_at),
             )
@@ -462,7 +487,7 @@ async fn test_provider_with_clients(
     };
     tasks.push(provider_task);
 
-    for client_id in client_ids {
+    for (client_id, client_pieces) in client_pieces {
         let permit = semaphore
             .clone()
             .acquire_owned()
@@ -471,14 +496,13 @@ async fn test_provider_with_clients(
         let cfg = config.clone();
         let provider_addr = provider_address.clone();
         let client_address: ClientAddress = client_id.into();
-        let repo = deal_repo.clone();
         let endpoints = cached_http_endpoints.clone();
         tasks.push(tokio::spawn(async move {
             let result = url_discovery_service::discover_url(
                 &cfg,
                 &provider_addr,
                 Some(client_address),
-                &repo,
+                client_pieces,
                 endpoints,
                 None,
             )
