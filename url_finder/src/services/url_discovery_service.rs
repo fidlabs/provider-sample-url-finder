@@ -30,6 +30,9 @@ pub struct UrlDiscoveryResult {
     pub sector_utilization_percent: Option<f64>,
     pub car_files_percent: Option<f64>,
     pub large_files_percent: Option<f64>,
+    /// A probe got a 2xx response, or failed TLS on the provider's own host.
+    /// Not stored.
+    pub reached_provider: bool,
 }
 
 impl UrlDiscoveryResult {
@@ -50,6 +53,7 @@ impl UrlDiscoveryResult {
             sector_utilization_percent: None,
             car_files_percent: None,
             large_files_percent: None,
+            reached_provider: false,
         }
     }
 
@@ -70,6 +74,7 @@ impl UrlDiscoveryResult {
             sector_utilization_percent: None,
             car_files_percent: None,
             large_files_percent: None,
+            reached_provider: false,
         }
     }
 }
@@ -232,6 +237,9 @@ pub async fn discover_url(
     result.sector_utilization_percent = sector_utilization_percent;
     result.car_files_percent = Some(analysis.car_files_percent);
     result.large_files_percent = Some(analysis.large_files_percent);
+    result.reached_provider = url_results
+        .iter()
+        .any(|r| r.content_length.is_some() || r.host_tls_failed);
 
     result.result_code = if working_url.is_some() {
         ResultCode::Success

@@ -1,7 +1,8 @@
 use crate::{
     config::Config,
     repository::{
-        DealRepository, StorageProvider, StorageProviderRepository, UrlResult, UrlResultRepository,
+        DealRepository, EndpointSource, StorageProvider, StorageProviderRepository, UrlResult,
+        UrlResultRepository,
     },
     services::url_discovery_service,
     types::{ClientAddress, ClientId, ProviderAddress, ProviderId, ResultCode},
@@ -22,7 +23,7 @@ const MAX_CONCURRENT_CLIENT_TESTS: usize = 5;
 
 // --- Helper Structs ---
 
-struct DiscoveryBatchStats {
+pub struct DiscoveryBatchStats {
     total: usize,
     ok: usize,
     failed: usize,
@@ -155,7 +156,8 @@ pub async fn run_url_discovery_scheduler(
     info!("URL discovery scheduler stopped");
 }
 
-async fn schedule_url_discoveries(
+/// Runs one batch of URL discovery.
+pub async fn schedule_url_discoveries(
     config: &Arc<Config>,
     sp_repo: &Arc<StorageProviderRepository>,
     url_repo: &Arc<UrlResultRepository>,
@@ -250,7 +252,12 @@ async fn process_single_provider(
 ) -> Result<ProviderOutcome> {
     let provider_id = &provider.provider_id;
 
-    if provider.cached_http_endpoints.is_none() {
+    // Endpoints and their source from one read, so an endpoint refresh during
+    // the probes cannot pair on-chain results with a cid.contact source.
+    let endpoint_state = sp_repo.get_endpoint_state(provider_id).await?;
+    let endpoint_source = endpoint_state.as_ref().and_then(|state| state.source);
+    let Some(cached_endpoints) = endpoint_state.and_then(|state| state.cached_http_endpoints)
+    else {
         warn!(
             "Provider {} has no cached endpoints but was picked up by URL discovery - scheduling mismatch",
             provider_id
@@ -259,7 +266,7 @@ async fn process_single_provider(
             .reschedule_url_discovery_delayed(provider_id)
             .await?;
         return Ok(ProviderOutcome::Skipped);
-    }
+    };
 
     if provider.url_discovery_status.as_deref() == Some("pending") {
         warn!(
@@ -279,7 +286,6 @@ async fn process_single_provider(
 
     debug!("Provider {} has {} clients", provider_id, clients.len());
 
-    let cached_endpoints = provider.cached_http_endpoints.clone().unwrap_or_default();
     let results = test_provider_with_clients(
         config,
         provider_id,
@@ -300,13 +306,10 @@ async fn process_single_provider(
         return Ok(ProviderOutcome::Skipped);
     }
 
-    // Extract provider-only result for storage_providers update
-    let provider_discovery = results.iter().find(|r| r.client_id.is_none());
-
     // System errors (infrastructure failure, not provider issue) - don't persist
-    let is_system_error = provider_discovery
-        .map(|r| r.result_code == ResultCode::Error)
-        .unwrap_or(false);
+    let is_system_error = results
+        .iter()
+        .any(|r| r.client_id.is_none() && r.result_code == ResultCode::Error);
 
     if is_system_error {
         warn!(
@@ -319,6 +322,18 @@ async fn process_single_provider(
         return Ok(ProviderOutcome::Skipped);
     }
 
+    let (measured, unmeasured): (Vec<_>, Vec<_>) = results
+        .into_iter()
+        .partition(|r| !is_unmeasured_chain_result(endpoint_source, r));
+    let provider_unmeasured = unmeasured.iter().any(|r| r.client_id.is_none());
+    if !unmeasured.is_empty() {
+        debug!(
+            "On-chain endpoints of f0{provider_id} did not answer for {} results, keeping their last results",
+            unmeasured.len()
+        );
+    }
+
+    let provider_discovery = measured.iter().find(|r| r.client_id.is_none());
     let (last_working_url, is_consistent, is_reliable, url_metadata, outcome) =
         match provider_discovery {
             Some(r) => (
@@ -345,7 +360,7 @@ async fn process_single_provider(
             ),
         };
 
-    let url_results: Vec<UrlResult> = results.into_iter().map(|r| r.into()).collect();
+    let url_results: Vec<UrlResult> = measured.into_iter().map(|r| r.into()).collect();
 
     match url_repo.insert_batch(&url_results).await {
         Ok(count) => debug!(
@@ -353,6 +368,14 @@ async fn process_single_provider(
             count, provider_id
         ),
         Err(e) => error!("Failed to insert URL results: {:?}", e),
+    }
+
+    if provider_unmeasured {
+        sp_repo.reset_url_discovery_pending(provider_id).await?;
+        sp_repo
+            .reschedule_url_discovery_delayed(provider_id)
+            .await?;
+        return Ok(ProviderOutcome::Skipped);
     }
 
     sp_repo
@@ -391,6 +414,18 @@ async fn process_single_provider(
     }
 
     Ok(outcome)
+}
+
+/// As in deal SLI runs: failed probes of endpoints guessed from on-chain
+/// multiaddrs say nothing about the provider, unless one reached its server.
+/// Such a result must not replace the last stored one.
+fn is_unmeasured_chain_result(
+    endpoint_source: Option<EndpointSource>,
+    result: &url_discovery_service::UrlDiscoveryResult,
+) -> bool {
+    endpoint_source == Some(EndpointSource::Chain)
+        && result.result_code == ResultCode::FailedToGetWorkingUrl
+        && !result.reached_provider
 }
 
 async fn test_provider_with_clients(

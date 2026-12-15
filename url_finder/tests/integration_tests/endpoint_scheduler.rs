@@ -216,32 +216,3 @@ async fn test_cid_contact_without_http_address_clears_endpoints_without_fallback
     );
     assert_eq!(provider_failure_count(&ctx).await, 1);
 }
-
-#[tokio::test]
-async fn test_url_discovery_skips_chain_endpoints() {
-    let ctx = TestContext::new().await;
-    seed_cached_endpoints(&ctx, 10).await;
-    mock_lotus(&ctx, &[CHAIN_WSS_MULTIADDR]).await;
-
-    refresh(&ctx).await;
-
-    let sp_repo = StorageProviderRepository::new(ctx.dbs.app_pool.clone());
-    sqlx::query(
-        r#"UPDATE
-                storage_providers
-           SET
-                next_url_discovery_at = NOW() - INTERVAL '1 minute'
-           WHERE
-                provider_id = $1"#,
-    )
-    .bind(PROVIDER_ID)
-    .execute(&ctx.dbs.app_pool)
-    .await
-    .expect("Failed to make provider due");
-
-    let due = sp_repo
-        .get_due_for_url_discovery(10)
-        .await
-        .expect("query should succeed");
-    assert!(due.is_empty());
-}

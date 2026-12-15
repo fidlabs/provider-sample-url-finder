@@ -257,9 +257,7 @@ impl DealSliService {
             &url_results,
             &aggregate,
         )?;
-        // On-chain endpoints are guessed from libp2p addresses, so their failure
-        // is no evidence that the provider's retrieval endpoint is down.
-        if endpoint_source == Some(EndpointSource::Chain) && aggregate.retrievable_count == 0 {
+        if chain_run_unmeasured(endpoint_source, &aggregate, &url_results) {
             mark_unmeasured(&mut run);
         }
 
@@ -301,6 +299,20 @@ fn build_piece_test_contexts(
             })
         })
         .collect()
+}
+
+/// On-chain endpoints are guessed from libp2p addresses, so their failure is
+/// no evidence that the provider's retrieval endpoint is down. A TLS failure
+/// is: the provider's own host serves a broken certificate.
+fn chain_run_unmeasured(
+    endpoint_source: Option<EndpointSource>,
+    aggregate: &ManifestResultAggregate,
+    url_results: &[ManifestUrlTestResult],
+) -> bool {
+    let tls_failed = url_results.iter().any(|result| result.host_tls_failed);
+    endpoint_source == Some(EndpointSource::Chain)
+        && aggregate.retrievable_count == 0
+        && !tls_failed
 }
 
 /// A run that did not test the provider: Hyperion ignores runs without
@@ -958,3 +970,64 @@ impl MeasurementState {
 
 #[allow(dead_code)]
 fn _preserve_type_reachability(_: Option<ErrorCode>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::UrlTestError;
+
+    fn failed_probe(error: UrlTestError) -> ManifestUrlTestResult {
+        ManifestUrlTestResult {
+            url: "https://sp.example.io:443/piece/x".to_string(),
+            retrievable: false,
+            size_matched: false,
+            observed_size_bytes: None,
+            response_time_ms: None,
+            host_tls_failed: error == UrlTestError::TlsError,
+            error: Some(error.to_string()),
+        }
+    }
+
+    fn nothing_retrievable() -> ManifestResultAggregate {
+        ManifestResultAggregate::default()
+    }
+
+    #[test]
+    fn unreachable_chain_endpoint_is_unmeasured() {
+        let results = [
+            failed_probe(UrlTestError::ConnectionRefused),
+            failed_probe(UrlTestError::HttpError(404)),
+        ];
+
+        assert!(chain_run_unmeasured(
+            Some(EndpointSource::Chain),
+            &nothing_retrievable(),
+            &results
+        ));
+    }
+
+    #[test]
+    fn tls_failure_on_chain_endpoint_is_measured() {
+        let results = [
+            failed_probe(UrlTestError::ConnectionRefused),
+            failed_probe(UrlTestError::TlsError),
+        ];
+
+        assert!(!chain_run_unmeasured(
+            Some(EndpointSource::Chain),
+            &nothing_retrievable(),
+            &results
+        ));
+    }
+
+    #[test]
+    fn failed_cid_contact_endpoint_is_measured() {
+        let results = [failed_probe(UrlTestError::ConnectionRefused)];
+
+        assert!(!chain_run_unmeasured(
+            Some(EndpointSource::CidContact),
+            &nothing_retrievable(),
+            &results
+        ));
+    }
+}
