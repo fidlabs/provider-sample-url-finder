@@ -39,43 +39,49 @@ async fn get_miner_info(config: &Config, address: &ProviderAddress) -> Result<se
 
     json.get_mut("result")
         .map(serde_json::Value::take)
+        .filter(serde_json::Value::is_object)
         .ok_or_else(|| match message {
             Some(m) => eyre!("{m}"),
             None => eyre!("Missing lotus rpc result"),
         })
 }
 
-pub async fn get_peer_id(config: &Config, address: &ProviderAddress) -> Result<String> {
-    debug!("get_peer_id address: {}", address);
+/// Peer ID and the multiaddrs the miner published on chain, from one
+/// `StateMinerInfo` call.
+pub struct MinerPeerInfo {
+    /// Curio miners may publish their peer ID only in the Curio contract.
+    pub peer_id: Option<String>,
+    pub multiaddrs: Vec<Multiaddr>,
+}
+
+pub async fn get_miner_peer_info(
+    config: &Config,
+    address: &ProviderAddress,
+) -> Result<MinerPeerInfo> {
+    debug!("get_miner_peer_info address: {address}");
 
     let miner_info = get_miner_info(config, address).await?;
     let peer_id = miner_info
         .get("PeerId")
         .and_then(|peer_id| peer_id.as_str())
-        .ok_or(eyre!("Missing lotus rpc PeerId"))?;
+        .map(str::to_string);
 
-    Ok(peer_id.to_string())
-}
-
-/// Multiaddrs the miner published on chain. Lotus returns them as base64 bytes.
-pub async fn get_miner_multiaddrs(
-    config: &Config,
-    address: &ProviderAddress,
-) -> Result<Vec<Multiaddr>> {
-    let miner_info = get_miner_info(config, address).await?;
+    // Lotus returns multiaddrs as base64 bytes.
     let encoded_addrs = miner_info
         .get("Multiaddrs")
         .and_then(|addrs| addrs.as_array())
         .cloned()
         .unwrap_or_default();
-
     let multiaddrs = encoded_addrs
         .iter()
         .filter_map(|addr| addr.as_str())
         .filter_map(decode_multiaddr)
         .collect();
 
-    Ok(multiaddrs)
+    Ok(MinerPeerInfo {
+        peer_id,
+        multiaddrs,
+    })
 }
 
 fn decode_multiaddr(encoded: &str) -> Option<Multiaddr> {

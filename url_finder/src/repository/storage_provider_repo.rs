@@ -588,6 +588,34 @@ impl StorageProviderRepository {
         Ok(())
     }
 
+    /// Keeps on-chain endpoints when Lotus cannot be asked for fresh ones.
+    /// Returns false when the provider has none.
+    pub async fn keep_chain_endpoints(
+        &self,
+        provider_id: &ProviderId,
+        result_code: ResultCode,
+    ) -> Result<bool> {
+        let result = sqlx::query!(
+            r#"UPDATE
+                    storage_providers
+               SET
+                    endpoints_fetched_at = NOW(),
+                    endpoints_result_code = $2,
+                    next_url_discovery_at = NOW(),
+                    updated_at = NOW()
+               WHERE
+                    provider_id = $1
+                    AND cached_http_endpoints IS NOT NULL
+                    AND endpoints_source = 'chain'
+            "#,
+            provider_id as &ProviderId,
+            result_code as ResultCode
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
     pub async fn mark_endpoint_fetch_failed(
         &self,
         provider_id: &ProviderId,
